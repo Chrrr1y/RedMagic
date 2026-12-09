@@ -17,82 +17,77 @@ public final class ModuleConfig {
         this.preferences = preferences;
     }
 
-    public void updateFromProvider(android.os.Bundle bundle) {
-        if (bundle == null) return;
-        providerValues.clear();
+    public boolean hasRemotePreferences() {
+        return preferences != null;
+    }
+
+    public boolean updateFromProvider(android.os.Bundle bundle) {
+        if (bundle == null) return false;
+        boolean changed = false;
+        java.util.Map<String, Object> nextValues = new java.util.HashMap<>();
         for (String key : bundle.keySet()) {
             Object v = bundle.get(key);
             if (v != null) {
-                providerValues.put(key, v);
+                nextValues.put(key, v);
+                Object previous = currentRawValue(key);
+                if (!valuesEquivalent(previous, v)) {
+                    changed = true;
+                }
             }
+        }
+        if (!changed) {
+            if (!providerValues.isEmpty()) {
+                for (String oldKey : providerValues.keySet()) {
+                    if (!nextValues.containsKey(oldKey)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            } else if (preferences != null) {
+                try {
+                    for (String oldKey : preferences.getAll().keySet()) {
+                        if (!nextValues.containsKey(oldKey)) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        providerValues.clear();
+        providerValues.putAll(nextValues);
+        return changed;
+    }
+
+    private static boolean valuesEquivalent(Object left, Object right) {
+        if (java.util.Objects.equals(left, right)) {
+            return true;
+        }
+        if (left instanceof java.util.Collection<?> && right instanceof java.util.Collection<?>) {
+            java.util.Collection<?> a = (java.util.Collection<?>) left;
+            java.util.Collection<?> b = (java.util.Collection<?>) right;
+            return a.size() == b.size() && a.containsAll(b);
+        }
+        return false;
+    }
+
+    private Object currentRawValue(String key) {
+        if (providerValues.containsKey(key)) {
+            return providerValues.get(key);
+        }
+        if (preferences == null) {
+            return null;
+        }
+        try {
+            return preferences.getAll().get(key);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
     public boolean enabled() {
         return getBoolean("enable_module", true);
-    }
-
-    public boolean browserEnabled() {
-        return getBoolean("browser_open_search", false)
-                || getBoolean("browser_skip_splash", false)
-                || getBoolean("browser_remove_info_tabs", false)
-                || getBoolean("browser_remove_homepage_info", false)
-                || getBoolean("browser_slim_mine", false)
-                || getBoolean("browser_remove_hot_words", false)
-                || getBoolean("browser_remove_search_shortcuts", false)
-                || getBoolean("browser_remove_download_hot", false)
-                || getBoolean("browser_remove_download_recommend", false)
-                || getBoolean("browser_compose_settings", false)
-                || getBoolean("browser_hide_switch_model", true)
-                || getBoolean("browser_disable_telemetry", false);
-    }
-
-    public boolean browserDisableTelemetry() {
-        return getBoolean("browser_disable_telemetry", false);
-    }
-
-    public boolean browserSkipSplash() {
-        return getBoolean("browser_skip_splash", false);
-    }
-
-    public boolean browserOpenSearch() {
-        return getBoolean("browser_open_search", false);
-    }
-
-    public boolean browserRemoveInfoTabs() {
-        return getBoolean("browser_remove_info_tabs", false);
-    }
-
-    public boolean browserRemoveHomePageInfo() {
-        return getBoolean("browser_remove_homepage_info", false);
-    }
-
-    public boolean browserSlimMine() {
-        return getBoolean("browser_slim_mine", false);
-    }
-
-    public boolean browserRemoveHotWords() {
-        return getBoolean("browser_remove_hot_words", false);
-    }
-
-    public boolean browserRemoveSearchShortcuts() {
-        return getBoolean("browser_remove_search_shortcuts", false);
-    }
-
-    public boolean browserRemoveDownloadHot() {
-        return getBoolean("browser_remove_download_hot", false);
-    }
-
-    public boolean browserRemoveDownloadRecommend() {
-        return getBoolean("browser_remove_download_recommend", false);
-    }
-
-    public boolean browserComposeSettings() {
-        return getBoolean("browser_compose_settings", false);
-    }
-
-    public boolean browserHideSwitchModel() {
-        return getBoolean("browser_hide_switch_model", true);
     }
 
     public boolean neostoreSkipSplash() {
@@ -107,6 +102,18 @@ public final class ModuleConfig {
         return getBoolean("neostore_auto_sign", false);
     }
 
+    public boolean neostoreHideMineRecommend() {
+        return getBoolean("neostore_hide_mine_recommend", false);
+    }
+
+    public boolean neostoreHideSearchHint() {
+        return getBoolean("neostore_hide_search_hint", false);
+    }
+
+    public boolean neostoreHideSearchDiscover() {
+        return getBoolean("neostore_hide_search_discover", false);
+    }
+
     public boolean neogameLocalSvip() {
         return getBoolean("neogame_local_svip", false);
     }
@@ -115,12 +122,28 @@ public final class ModuleConfig {
         return getBoolean("game_super_resolution_unlimited_apps", false);
     }
 
+    public boolean gameAudioEqualizerAllGames() {
+        return getBoolean("game_audio_equalizer_all_games", false);
+    }
+
     public boolean desktopRecentTaskDisplayMemory() {
         return getBoolean("system_desktop_recent_task_display_memory", false);
     }
 
     public boolean beautifySkipSplashAds() {
         return getBoolean("beautify_skip_splash_ads", false);
+    }
+
+    public boolean systemuiUseNativeNotificationIcon() {
+        return getBoolean("systemui_native_notification_icon", true);
+    }
+
+    public boolean systemuiUseShadeNativeNotificationIcon() {
+        return getBoolean("systemui_shade_native_notification_icon", false);
+    }
+
+    public boolean systemuiMaterialMediaPlayer() {
+        return getBoolean("systemui_material_media_player", false);
     }
 
     public boolean getBoolean(String key, boolean defaultValue) {

@@ -2,15 +2,22 @@ package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import dev.lackluster.redmagichelper.hook.HostAdapter;
@@ -32,98 +39,647 @@ public final class NeoStoreAdapter implements HostAdapter {
             installSplashBypass(session);
         }
 
-        if ("cn.nubia.neostore".equals(session.packageName())
-                && session.config().neostoreAutoSign()) {
-            installAutoSign(session);
+        if (!gameCenter) {
+            if (session.config().neostoreAutoSign()) {
+                installAutoSign(session);
+            }
+            if (session.config().neostoreHideMineRecommend()) {
+                installHideMineRecommend(session);
+            }
+            if (session.config().neostoreHideSearchHint()) {
+                installHideSearchHint(session);
+            }
+            if (session.config().neostoreHideSearchDiscover()) {
+                installHideSearchDiscover(session);
+            }
         }
 
-        if ("cn.nubia.neogamecenter".equals(session.packageName())
-                && session.config().neogameLocalSvip()) {
+        if (gameCenter && session.config().neogameLocalSvip()) {
             installLocalSvip(session);
         }
 
         session.log("NEOSTORE_ADAPTER_INSTALLED package=" + session.packageName());
     }
 
-    /** Use NeoStore's own sign-status request and its own record-sign API. */
-    private static void installAutoSign(HookSession session) {
-        Class<?> callback = session.findClass("cn.nubia.neostore.model.w2$d");
-        session.hook(callback, "onSuccess", chain -> {
-            Object result = chain.proceed();
-            Object response = HookValues.arg(chain, 0);
-            Integer status = HookValues.invokeInt(response, "a");
-            if (status == null) {
-                session.missing("method=cn.nubia.neostore.model.w2$d response#a()");
-            } else if (status == 0) {
-                requestNeoStoreSign(session);
-            } else if (status == 1) {
-                session.log("NEOSTORE_AUTO_SIGN_ALREADY_DONE");
-            }
-            return result;
-        }, Object.class, String.class);
+    private static final class AutoSignState {
+        static final String PREFS = "rmh_neostore_auto_sign";
+        static final String KEY_SIGNED = "signed_day_user";
+        static final long STATUS_COOLDOWN_MS = 10_000L;
+        static final int MAX_ATTEMPTS = 3;
 
-        Class<?> home = session.findClass("cn.nubia.neostore.ui.main.HomeActivity");
-        final Class<?> homeType = home;
-        session.hook(home, "onResume", chain -> {
-            Object result = chain.proceed();
-            if (homeType != null && homeType.isInstance(chain.getThisObject())) {
-                new Handler(Looper.getMainLooper()).postDelayed(
-                        () -> requestNeoStoreSignStatus(session), 1200L);
+        final Handler main = new Handler(Looper.getMainLooper());
+        volatile String signedKey;
+        volatile boolean signInFlight;
+        volatile long lastStatusReqMs;
+        volatile long lastSignStatusSeenMs;
+        volatile int attempts;
+        volatile Context appContext;
+    }
+
+    /**
+     * EventBus-driven, once-per-day, version-adaptive auto-sign using NeoStore's own
+     * BonusPoint endpoints and the "request_sign" tag so UserCenterFragment updates its UI.
+     */
+    private static void installAutoSign(HookSession session) {
+        final AutoSignState state = new AutoSignState();
+
+        Class<?> eventBus = session.findOptionalClass("org.simple.eventbus.EventBus");
+        if (eventBus != null) {
+            session.hook(eventBus, "post", chain -> {
+                Object result = chain.proceed();
+                Object event = HookValues.arg(chain, 0);
+                Object tagObj = HookValues.arg(chain, 1);
+                if (!(tagObj instanceof String)) {
+                    return result;
+                }
+                String tag = (String) tagObj;
+                if ("request_get_user_sign".equals(tag)
+                        && event != null && !(event instanceof Throwable)) {
+                    state.lastSignStatusSeenMs = System.currentTimeMillis();
+                    Integer flag = invokeUniqueNoArgInt(event);
+                    if (flag != null) {
+                        if (flag == 1) {
+                            state.signInFlight = false;
+                            markSignedToday(session, state);
+                            session.log("NEOSTORE_AUTO_SIGN_ALREADY_DONE");
+                        } else if (flag == 0
+                                && !isSignedToday(session, state)
+                                && !state.signInFlight
+                                && state.attempts < AutoSignState.MAX_ATTEMPTS
+                                && isNeoStoreLoggedIn(session)) {
+                            state.signInFlight = true;
+                            state.attempts++;
+                            state.main.post(() -> invokeRecordSign(session, "request_sign"));
+                        }
+                    }
+                } else if ("request_sign".equals(tag) || "request_record_sign".equals(tag)) {
+                    state.signInFlight = false;
+                    if (event != null && !(event instanceof Throwable)) {
+                        Integer status = invokeUniqueNoArgInt(event);
+                        if (status != null && (status == 0 || status == -1)) {
+                            markSignedToday(session, state);
+                            if (status == 0) {
+                                state.main.postDelayed(
+                                        () -> invokeGetUserScore(session), 800L);
+                            }
+                            session.log("NEOSTORE_AUTO_SIGN_COMPLETED status=" + status);
+                        }
+                    } else if (!isSignedToday(session, state)
+                            && state.attempts < AutoSignState.MAX_ATTEMPTS) {
+                        long delay = state.attempts <= 1 ? 5_000L : 15_000L;
+                        state.main.postDelayed(
+                                () -> requestSignStatusIfNeeded(session, state, true), delay);
+                    }
+                } else if ("request_check_login".equals(tag)
+                        && event != null && !(event instanceof Throwable)) {
+                    // AccountMgr.y(z1) posts request_check_login BEFORE assigning the logged-in
+                    // user and firing w2.f(). Wait briefly, then query only if no sign-status
+                    // response arrived from NeoStore's own login bootstrap.
+                    final long loginTs = System.currentTimeMillis();
+                    state.main.postDelayed(() -> {
+                        if (state.lastSignStatusSeenMs < loginTs) {
+                            requestSignStatusIfNeeded(session, state, false);
+                        }
+                    }, 1500L);
+                } else if ("request_check_logout".equals(tag)) {
+                    state.signedKey = null;
+                    state.signInFlight = false;
+                    state.attempts = 0;
+                    state.lastStatusReqMs = 0L;
+                }
+                return result;
+            }, Object.class, String.class);
+        } else {
+            // Legacy fallback if EventBus class is ever relocated.
+            Class<?> callback = session.findOptionalClass("cn.nubia.neostore.model.w2$d");
+            if (callback != null) {
+                session.hook(callback, "onSuccess", chain -> {
+                    Object result = chain.proceed();
+                    Object response = HookValues.arg(chain, 0);
+                    Integer flag = invokeUniqueNoArgInt(response);
+                    if (flag != null && flag == 0
+                            && !isSignedToday(session, state)
+                            && !state.signInFlight
+                            && state.attempts < AutoSignState.MAX_ATTEMPTS) {
+                        state.signInFlight = true;
+                        state.attempts++;
+                        state.main.post(() -> invokeRecordSign(session, "request_sign"));
+                    } else if (flag != null && flag == 1) {
+                        markSignedToday(session, state);
+                    }
+                    return result;
+                }, Object.class, String.class);
             }
-            return result;
-        });
-        // HomeActivity.A0() is the real page-entry bootstrap on the shipped
-        // build. onResume() is not guaranteed to run again when returning
-        // from the sign-in dialog, so query after both lifecycle paths.
-        session.hook(home, "A0", chain -> {
-            Object result = chain.proceed();
-            new Handler(Looper.getMainLooper()).postDelayed(
-                    () -> requestNeoStoreSignStatus(session), 300L);
-            return result;
-        });
+        }
+
+        Class<?> home = session.findOptionalClass("cn.nubia.neostore.ui.main.HomeActivity");
+        if (home != null) {
+            final Class<?> homeType = home;
+            session.hook(home, "onResume", chain -> {
+                Object result = chain.proceed();
+                Object owner = chain.getThisObject();
+                if (homeType.isInstance(owner) && owner instanceof Activity) {
+                    state.appContext = ((Activity) owner).getApplicationContext();
+                    if (!isSignedToday(session, state)) {
+                        state.main.postDelayed(
+                                () -> requestSignStatusIfNeeded(session, state, false), 800L);
+                    }
+                }
+                return result;
+            });
+        }
         session.log("NEOSTORE_AUTO_SIGN_HOOKED");
     }
 
-    private static void requestNeoStoreSignStatus(HookSession session) {
+    private static void requestSignStatusIfNeeded(
+            HookSession session,
+            AutoSignState state,
+            boolean ignoreCooldown
+    ) {
+        if (state.signInFlight || state.attempts >= AutoSignState.MAX_ATTEMPTS) {
+            return;
+        }
+        if (isSignedToday(session, state) || !isNeoStoreLoggedIn(session)) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!ignoreCooldown && now - state.lastStatusReqMs < AutoSignState.STATUS_COOLDOWN_MS) {
+            return;
+        }
+        state.lastStatusReqMs = now;
+        invokeGetSignStatus(session);
+    }
+
+    private static String todayUserKey(HookSession session) {
+        String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+        int userId = getNeoStoreUserId(session);
+        return day + ":" + userId;
+    }
+
+    private static boolean isSignedToday(HookSession session, AutoSignState state) {
+        String key = todayUserKey(session);
+        if (key.equals(state.signedKey)) {
+            return true;
+        }
+        Context ctx = state.appContext;
+        if (ctx != null) {
+            try {
+                SharedPreferences sp = ctx.getSharedPreferences(
+                        AutoSignState.PREFS, Context.MODE_PRIVATE);
+                if (key.equals(sp.getString(AutoSignState.KEY_SIGNED, null))) {
+                    state.signedKey = key;
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void markSignedToday(HookSession session, AutoSignState state) {
+        String key = todayUserKey(session);
+        state.signedKey = key;
+        Context ctx = state.appContext;
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(AutoSignState.PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(AutoSignState.KEY_SIGNED, key)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Object resolveAccountMgr(HookSession session) {
+        Class<?> accountClass = session.findOptionalClass("cn.nubia.neostore.model.b");
+        if (accountClass == null) {
+            return null;
+        }
         try {
-            Class<?> model = session.findClass("cn.nubia.neostore.model.w2");
-            Field singleton = HookValues.findField(model, "n");
-            Object instance = singleton == null ? null : singleton.get(null);
+            Method factory = session.findStructuralMethod(
+                    accountClass, new String[]{"l"}, accountClass, Boolean.TRUE);
+            if (factory != null) {
+                factory.setAccessible(true);
+                return factory.invoke(null);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isNeoStoreLoggedIn(HookSession session) {
+        Object mgr = resolveAccountMgr(session);
+        if (mgr == null) {
+            return false;
+        }
+        try {
+            Method loggedIn = session.findStructuralMethod(
+                    mgr.getClass(), new String[]{"o"}, boolean.class, Boolean.FALSE);
+            if (loggedIn != null) {
+                loggedIn.setAccessible(true);
+                return Boolean.TRUE.equals(loggedIn.invoke(mgr));
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String getNeoStoreTokenId(HookSession session) {
+        Object mgr = resolveAccountMgr(session);
+        if (mgr == null) {
+            return null;
+        }
+        Object token = HookValues.invokeNoArg(mgr, "p");
+        return token instanceof String ? (String) token : null;
+    }
+
+    private static int getNeoStoreUserId(HookSession session) {
+        Object mgr = resolveAccountMgr(session);
+        if (mgr == null) {
+            return 0;
+        }
+        Integer uid = HookValues.invokeInt(mgr, "q");
+        return uid != null && uid > 0 ? uid : 0;
+    }
+
+    private static Object resolveSignModelSingleton(HookSession session) {
+        Class<?> model = session.findOptionalClass("cn.nubia.neostore.model.w2");
+        if (model == null) {
+            return null;
+        }
+        try {
+            Field f = HookValues.findField(model, "n");
+            if (f != null && Modifier.isStatic(f.getModifiers())) {
+                Object val = f.get(null);
+                if (val != null) {
+                    return val;
+                }
+            }
+            for (Field field : model.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())
+                        && model.isAssignableFrom(field.getType())) {
+                    field.setAccessible(true);
+                    Object val = field.get(null);
+                    if (val != null) {
+                        return val;
+                    }
+                }
+            }
+            Method values = HookValues.findNoArgMethod(model, "values");
+            if (values != null) {
+                Object arr = values.invoke(null);
+                if (arr instanceof Object[] && ((Object[]) arr).length > 0) {
+                    return ((Object[]) arr)[0];
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Method resolveRecordSignMethod(HookSession session, Class<?> modelClass) {
+        if (modelClass == null) {
+            return null;
+        }
+        return session.findStructuralMethod(
+                modelClass, new String[]{"g", "k"}, void.class, Boolean.FALSE, String.class);
+    }
+
+    private static void invokeGetSignStatus(HookSession session) {
+        try {
+            Object instance = resolveSignModelSingleton(session);
             if (instance == null) {
-                session.missing("field=cn.nubia.neostore.model.w2#n");
+                session.missing("singleton=cn.nubia.neostore.model.w2");
                 return;
             }
-            Method getStatus = HookValues.findNoArgMethod(instance, "j");
+            Class<?> modelClass = instance.getClass();
+            if (modelClass.isAnonymousClass() || modelClass.getSuperclass() != Object.class) {
+                Class<?> sup = modelClass.getSuperclass();
+                if (sup != null && sup != Object.class && sup != Enum.class) {
+                    modelClass = sup;
+                }
+            }
+            Method recordSign = resolveRecordSignMethod(session, modelClass);
+            // Version mapping: recordSign "g" -> status "f" (v4.9.7), recordSign "k" -> status "j" (older).
+            String[] candidates = (recordSign != null && "k".equals(recordSign.getName()))
+                    ? new String[]{"j", "f"}
+                    : new String[]{"f", "j"};
+            Method getStatus = HookValues.findNoArgMethod(modelClass, candidates);
             if (getStatus == null) {
-                session.missing("method=cn.nubia.neostore.model.w2#j()");
+                session.missing("method=cn.nubia.neostore.model.w2#f|j()");
                 return;
             }
             getStatus.invoke(instance);
-            session.log("NEOSTORE_AUTO_SIGN_STATUS_REQUESTED");
+            session.log("NEOSTORE_AUTO_SIGN_STATUS_REQUESTED method=" + getStatus.getName());
         } catch (Throwable error) {
             session.log("NEOSTORE_AUTO_SIGN_STATUS_FAILED "
                     + error.getClass().getSimpleName());
         }
     }
 
-    private static void requestNeoStoreSign(HookSession session) {
+    private static void invokeRecordSign(HookSession session, String eventTag) {
         try {
-            Class<?> model = session.findClass("cn.nubia.neostore.model.w2");
-            Field singleton = HookValues.findField(model, "n");
-            Object instance = singleton == null ? null : singleton.get(null);
-            Method sign = HookValues.findMethod(instance, "k", String.class);
-            if (sign == null) {
-                session.missing("method=cn.nubia.neostore.model.w2#k(String)");
+            Object instance = resolveSignModelSingleton(session);
+            if (instance != null) {
+                Class<?> modelClass = instance.getClass();
+                if (modelClass.getSuperclass() != null
+                        && modelClass.getSuperclass() != Object.class
+                        && modelClass.getSuperclass() != Enum.class) {
+                    modelClass = modelClass.getSuperclass();
+                }
+                Method sign = resolveRecordSignMethod(session, modelClass);
+                if (sign != null) {
+                    sign.setAccessible(true);
+                    sign.invoke(instance, eventTag);
+                    session.log("NEOSTORE_AUTO_SIGN_REQUESTED method=" + sign.getName());
+                    return;
+                }
+            }
+
+            // Universal fallback via unobfuscated BusinessRequestorImp:
+            // unique 5-arg method (String token, int actionValue, String softId, String tag, Callback cb)
+            if (invokeRecordSignViaRequestor(session, eventTag)) {
+                session.log("NEOSTORE_AUTO_SIGN_REQUESTED via=BusinessRequestorImp");
                 return;
             }
-            // w2.k() delegates to the record-sign endpoint.  The shipped
-            // NeoStore build uses this exact event name; request_sign is
-            // only the UI/request log label and does not record the sign-in.
-            sign.invoke(instance, "request_record_sign");
-            session.log("NEOSTORE_AUTO_SIGN_REQUESTED");
+            session.missing("method=cn.nubia.neostore.model.w2#g|k(String)");
         } catch (Throwable error) {
-            session.log("NEOSTORE_AUTO_SIGN_FAILED "
-                    + error.getClass().getSimpleName());
+            session.log("NEOSTORE_AUTO_SIGN_FAILED " + error.getClass().getSimpleName());
+        }
+    }
+
+    private static boolean invokeRecordSignViaRequestor(HookSession session, String eventTag) {
+        String token = getNeoStoreTokenId(session);
+        if (token == null || token.isEmpty()) {
+            return false;
+        }
+        Class<?> requestorClass = session.findOptionalClass(
+                "cn.nubia.neostore.controler.BusinessRequestorImp");
+        if (requestorClass == null) {
+            return false;
+        }
+        try {
+            Method factory = session.findUniqueMethod(requestorClass, requestorClass, Boolean.TRUE);
+            if (factory == null) {
+                return false;
+            }
+            factory.setAccessible(true);
+            Object requestor = factory.invoke(null);
+            if (requestor == null) {
+                return false;
+            }
+            Method matched = null;
+            int count = 0;
+            for (Method m : requestorClass.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) {
+                    continue;
+                }
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 5
+                        && p[0] == String.class
+                        && p[1] == int.class
+                        && p[2] == String.class
+                        && p[3] == String.class) {
+                    matched = m;
+                    count++;
+                }
+            }
+            if (count == 1 && matched != null) {
+                matched.setAccessible(true);
+                matched.invoke(requestor, token, 1, null, eventTag, null);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void invokeGetUserScore(HookSession session) {
+        try {
+            Object instance = resolveSignModelSingleton(session);
+            if (instance == null) {
+                return;
+            }
+            Class<?> modelClass = instance.getClass();
+            if (modelClass.getSuperclass() != null
+                    && modelClass.getSuperclass() != Object.class
+                    && modelClass.getSuperclass() != Enum.class) {
+                modelClass = modelClass.getSuperclass();
+            }
+            Method recordSign = resolveRecordSignMethod(session, modelClass);
+            String[] candidates = (recordSign != null && "k".equals(recordSign.getName()))
+                    ? new String[]{"i", "e"}
+                    : new String[]{"e", "i"};
+            Method getScore = HookValues.findNoArgMethod(modelClass, candidates);
+            if (getScore != null) {
+                getScore.invoke(instance);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Integer invokeUniqueNoArgInt(Object target) {
+        if (target == null) {
+            return null;
+        }
+        Integer direct = HookValues.invokeInt(target, "a");
+        if (direct != null) {
+            return direct;
+        }
+        try {
+            Method matched = null;
+            int count = 0;
+            for (Method m : target.getClass().getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isSynthetic()
+                        && m.getParameterCount() == 0
+                        && m.getReturnType() == int.class) {
+                    matched = m;
+                    count++;
+                }
+            }
+            if (count == 1 && matched != null) {
+                matched.setAccessible(true);
+                Object val = matched.invoke(target);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Hide the "更多推荐" (RecommendAdsView) module in NeoStore's Mine (UserCenterFragment) page. */
+    private static void installHideMineRecommend(HookSession session) {
+        Class<?> recAdsView = session.findOptionalClass("cn.nubia.neostore.view.RecommendAdsView");
+        Class<?> topicEnum = session.findOptionalClass("cn.nubia.neostore.model.e3");
+        if (recAdsView != null) {
+            Method reqMethod = topicEnum != null
+                    ? session.findStructuralMethod(
+                            recAdsView, new String[]{"j"}, void.class, Boolean.FALSE, topicEnum)
+                    : findSingleEnumArgMethod(recAdsView, "j");
+            if (reqMethod != null) {
+                session.hook(reqMethod, chain -> {
+                    Object topic = HookValues.arg(chain, 0);
+                    Object self = chain.getThisObject();
+                    boolean isMineRecommend = "USER_CENTER_RECOMMEND_TOPIC".equals(String.valueOf(topic))
+                            || "我的页".equals(HookValues.readField(self, "q"));
+                    if (isMineRecommend) {
+                        if (self instanceof View) {
+                            ((View) self).setVisibility(View.GONE);
+                        }
+                        return null;
+                    }
+                    return chain.proceed();
+                });
+            }
+        }
+
+        Class<?> userCenterFragment = session.findOptionalClass(
+                "cn.nubia.neostore.ui.usercenter.UserCenterFragment");
+        if (userCenterFragment != null) {
+            session.hookAny(userCenterFragment, new String[]{"w0", "onCreateView"}, chain -> {
+                Object res = chain.proceed();
+                if (res instanceof View) {
+                    hideViewByName((View) res, session.packageName(), "rec_ads_view");
+                }
+                return res;
+            }, LayoutInflater.class, ViewGroup.class, Bundle.class);
+        }
+        session.log("NEOSTORE_HIDE_MINE_RECOMMEND_INSTALLED");
+    }
+
+    /** Suppress rolling promotional hot-search hints in the Home & Search top search bar. */
+    private static void installHideSearchHint(HookSession session) {
+        Class<?> searchEngine = session.findOptionalClass("cn.nubia.neostore.model.y2");
+        if (searchEngine != null) {
+            session.hook(searchEngine, "c", chain -> null);
+        }
+        Class<?> keywordModel = session.findOptionalClass("cn.nubia.neostore.model.u1");
+        Class<?> homeActivity = session.findOptionalClass("cn.nubia.neostore.ui.main.HomeActivity");
+        if (homeActivity != null) {
+            if (keywordModel != null) {
+                session.hook(homeActivity, "showSearchHint", chain -> null, keywordModel);
+            } else {
+                session.hook(homeActivity, "showSearchHint", chain -> null);
+            }
+        }
+        Class<?> neoSearchActivity = session.findOptionalClass(
+                "cn.nubia.neostore.ui.search.NeoSearchActivity");
+        if (neoSearchActivity != null) {
+            if (keywordModel != null) {
+                session.hook(neoSearchActivity, "showSearchHint", chain -> null, keywordModel);
+            } else {
+                session.hook(neoSearchActivity, "showSearchHint", chain -> null);
+            }
+        }
+        Class<?> customSearchView = session.findOptionalClass(
+                "cn.nubia.neostore.view.CustomSearchView");
+        if (customSearchView != null && keywordModel != null) {
+            session.hook(customSearchView, "setHint", chain -> null, keywordModel);
+        }
+        session.log("NEOSTORE_HIDE_SEARCH_HINT_INSTALLED");
+    }
+
+    /**
+     * Remove Hot Search ("热门搜索"), Discover More Apps ("发现更多应用"), and Hot Search Words
+     * ("搜索热词") under the search box while keeping Search History intact and instant.
+     */
+    private static void installHideSearchDiscover(HookSession session) {
+        // 1. Short-circuit HotSearchPresenter.C() directly to SearchEngine.b() (local search
+        // history) so no network requests, spinner flash, or cache fallback occur.
+        Class<?> hotPresenter = session.findOptionalClass("d1.a");
+        if (hotPresenter != null) {
+            session.hook(hotPresenter, "C", chain -> {
+                Object engine = HookValues.readField(chain.getThisObject(), "p");
+                if (engine != null) {
+                    HookValues.invokeNoArg(engine, "b");
+                }
+                return null;
+            });
+        }
+
+        // 2. Block "发现更多应用" HorizontalAppsView(UPDATE_PAGE_SEARCH_TOPIC) loader.
+        Class<?> horizontalApps = session.findOptionalClass(
+                "cn.nubia.neostore.view.HorizontalAppsView");
+        Class<?> topicEnum = session.findOptionalClass("cn.nubia.neostore.model.e3");
+        if (horizontalApps != null) {
+            Method reqMethod = topicEnum != null
+                    ? session.findStructuralMethod(
+                            horizontalApps, new String[]{"d"}, void.class, Boolean.FALSE, topicEnum)
+                    : findSingleEnumArgMethod(horizontalApps, "d");
+            if (reqMethod != null) {
+                session.hook(reqMethod, chain -> {
+                    Object topic = HookValues.arg(chain, 0);
+                    Object self = chain.getThisObject();
+                    boolean isSearchDiscover = "UPDATE_PAGE_SEARCH_TOPIC".equals(String.valueOf(topic))
+                            || "搜索页发现更多应用".equals(HookValues.readField(self, "p"));
+                    if (isSearchDiscover) {
+                        if (self instanceof View) {
+                            ((View) self).setVisibility(View.GONE);
+                        }
+                        return null;
+                    }
+                    return chain.proceed();
+                });
+            }
+        }
+
+        // 3. View-layer guards in HotWordAndHistoryFragment (preserves liner_recent_search).
+        Class<?> hotFragment = session.findOptionalClass(
+                "cn.nubia.neostore.ui.search.HotWordAndHistoryFragment");
+        if (hotFragment != null) {
+            session.hookStructural(hotFragment, new String[]{"P"},
+                    void.class, Boolean.FALSE, chain -> null, List.class);
+            session.hookStructural(hotFragment, new String[]{"C"},
+                    void.class, Boolean.FALSE, chain -> null, Map.class);
+            session.hook(hotFragment, "onCreateView", chain -> {
+                Object res = chain.proceed();
+                if (res instanceof View) {
+                    View root = (View) res;
+                    hideViewByName(root, session.packageName(), "hotapp_layout");
+                    hideViewByName(root, session.packageName(), "hot_layout");
+                    hideViewByName(root, session.packageName(), "horizontal_recommend_view");
+                }
+                return res;
+            }, LayoutInflater.class, ViewGroup.class, Bundle.class);
+        }
+        session.log("NEOSTORE_HIDE_SEARCH_DISCOVER_INSTALLED");
+    }
+
+    private static Method findSingleEnumArgMethod(Class<?> type, String preferredName) {
+        if (type == null) {
+            return null;
+        }
+        Method matched = null;
+        int count = 0;
+        try {
+            for (Method m : type.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) {
+                    continue;
+                }
+                if (m.getParameterCount() == 1
+                        && Enum.class.isAssignableFrom(m.getParameterTypes()[0])
+                        && m.getReturnType() == void.class) {
+                    if (preferredName != null && preferredName.equals(m.getName())) {
+                        return m;
+                    }
+                    matched = m;
+                    count++;
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return count == 1 ? matched : null;
+    }
+
+    private static void hideViewByName(View root, String packageName, String viewName) {
+        View target = HookValues.findView(root, packageName, viewName);
+        if (target != null) {
+            target.setVisibility(View.GONE);
         }
     }
 

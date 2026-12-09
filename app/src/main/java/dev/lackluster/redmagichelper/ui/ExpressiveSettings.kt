@@ -12,8 +12,6 @@ import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Typeface
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -49,7 +47,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -135,10 +132,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -1336,49 +1330,13 @@ private fun ExpressiveCategoryItem(
 
 @Composable
 private fun SettingCategoryIcon(category: SettingCategory, modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    var browserIcon by remember(context, category) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(context, category) {
-        if (category == SettingCategory.BROWSER) {
-            browserIcon = withContext(Dispatchers.IO) { loadBrowserApplicationIcon(context) }
-        }
-    }
-
-    val loadedBrowserIcon = browserIcon
-    if (category == SettingCategory.BROWSER && loadedBrowserIcon != null) {
-        Image(
-            bitmap = loadedBrowserIcon,
-            contentDescription = null,
-            modifier = modifier,
-            contentScale = ContentScale.Fit
-        )
-    } else {
-        Icon(
-            painter = painterResource(category.iconRes),
-            contentDescription = null,
-            modifier = modifier,
-            tint = Color.Unspecified
-        )
-    }
+    Icon(
+        painter = painterResource(category.iconRes),
+        contentDescription = null,
+        modifier = modifier,
+        tint = Color.Unspecified
+    )
 }
-
-private fun loadBrowserApplicationIcon(context: Context): ImageBitmap? = runCatching {
-    val packageManager = context.applicationContext.packageManager
-    val icon = sequenceOf("cn.nubia.browser", "com.nubia.browser", "com.nubia.brwoser")
-        .mapNotNull { packageName -> runCatching { packageManager.getApplicationIcon(packageName) }.getOrNull() }
-        .firstOrNull()
-        ?: return@runCatching null
-
-    val bitmapSize = 144
-    Bitmap.createBitmap(bitmapSize, bitmapSize, Bitmap.Config.ARGB_8888).also { bitmap ->
-        val canvas = Canvas(bitmap)
-        icon.mutate().apply {
-            setBounds(0, 0, bitmapSize, bitmapSize)
-            draw(canvas)
-        }
-    }
-        .asImageBitmap()
-}.getOrNull()
 
 /**
  * Category Detail View showing all settings with M3 Expressive card grouping.
@@ -3183,26 +3141,17 @@ private fun getPackagesForCategory(category: SettingCategory): List<String> = wh
     )
     SettingCategory.FILES -> listOf("cn.nubia.filebrowser")
     SettingCategory.OTHERS -> listOf("com.android.nfc")
-    SettingCategory.BROWSER -> listOf("cn.nubia.browser")
 }
 
 private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
-    // 浏览器适配
-    "browser_open_search",
-    "browser_skip_splash",
-    "browser_remove_info_tabs",
-    "browser_remove_homepage_info",
-    "browser_slim_mine",
-    "browser_remove_hot_words",
-    "browser_remove_search_shortcuts",
-    "browser_remove_download_hot",
-    "browser_remove_download_recommend" -> listOf("cn.nubia.browser")
-
     // 系统界面 (SystemUI)
     "systemui_screen_off_show_seconds",
     "systemui_screen_off_period",
     "statusbar_clock_pull_down_show_period",
     "statusbar_clock_show_seconds",
+    "systemui_native_notification_icon",
+    "systemui_shade_native_notification_icon",
+    "systemui_material_media_player",
     "lockscreen_custom_font_switch",
     "lockscreen_system_font_path",
     "lockscreen_custom_font_imported_name",
@@ -3236,6 +3185,11 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "game_space_sound_effects_unfreeze" -> listOf(
         "cn.nubia.gamelauncher",
         "cn.nubia.gameassist"
+    )
+    "game_audio_equalizer_all_games" -> listOf(
+        "cn.nubia.gameassist",
+        "cn.nubia.gamelauncher",
+        "cn.zte.gamefloat"
     )
     "game_sight_assist_unfreeze" -> listOf(
         "cn.nubia.gameassist",
@@ -3300,7 +3254,10 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "neostore_skip_splash",
     "neostore_download_enabled",
     "neostore_download_count",
-    "neostore_auto_sign" -> listOf("cn.nubia.neostore")
+    "neostore_auto_sign",
+    "neostore_hide_mine_recommend",
+    "neostore_hide_search_hint",
+    "neostore_hide_search_discover" -> listOf("cn.nubia.neostore")
 
     "neogamecenter_skip_splash",
     "neogame_local_svip" -> listOf("cn.nubia.neogamecenter")

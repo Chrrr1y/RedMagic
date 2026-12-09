@@ -2,7 +2,11 @@ package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.content.Context;
 import android.provider.Settings;
+import android.view.View;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -13,6 +17,13 @@ import dev.lackluster.redmagichelper.util.GfrcCapabilityPolicy;
 
 /** Game-assistant and game-helper capability hooks. */
 public final class GameAssistAdapter implements HostAdapter {
+    private static final ThreadLocal<String> ACTIVE_SR_PACKAGE = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> IN_SR_TILE_ACTION =
+            ThreadLocal.withInitial(() -> 0);
+    private static final ThreadLocal<Integer> IN_FREEFORM_BYPASS =
+            ThreadLocal.withInitial(() -> 0);
+    private static final ThreadLocal<Integer> IN_GFRC_OBSERVER =
+            ThreadLocal.withInitial(() -> 0);
     @Override
     public void install(HookSession session) {
         installFixedScreenStateGuard(session);
@@ -32,13 +43,14 @@ public final class GameAssistAdapter implements HostAdapter {
         boolean forceOverlay = session.config().getBoolean("game_force_overlay_capability", false);
         boolean voiceUnfreeze = session.config().getBoolean("game_magic_voice_unfreeze", false);
         boolean soundUnfreeze = session.config().getBoolean("game_space_sound_effects_unfreeze", false);
+        boolean audioEqualizerAllGames = session.config().gameAudioEqualizerAllGames();
         boolean sightUnfreeze = session.config().getBoolean("game_sight_assist_unfreeze", false);
         boolean freeformUnfreeze = session.config().getBoolean(
                 "game_allow_third_party_freeform", false);
         boolean safeFeatureGate = globalBlacklistBypass || shoulderEnabled || comboEnabled
                 || superResolutionUnlimited || vibrationUnlimited || forceOverlay
-                || voiceUnfreeze || soundUnfreeze || sightUnfreeze || freeformUnfreeze
-                || suppressSuperResolutionToasts;
+                || voiceUnfreeze || soundUnfreeze || audioEqualizerAllGames
+                || sightUnfreeze || freeformUnfreeze || suppressSuperResolutionToasts;
         if (!safeFeatureGate) {
             session.log("GAME_FEATURES_DISABLED");
             return;
@@ -46,18 +58,15 @@ public final class GameAssistAdapter implements HostAdapter {
 
         SuperResolutionToastPolicy.install(session, suppressSuperResolutionToasts);
 
-        // RedMagicOS stores the final per-game deny list in Settings.Global
-        // and consults it after the Java capability checks. The stock value
-        // contains package-specific entries for keylink/range-line, which is
-        // why a successful TGK hook can still be blocked. Return an empty deny
-        // list for explicitly enabled entries, or all features when the
-        // global bypass switch is enabled.
+        // RedMagicOS stores the final per-game deny/allow lists in Settings.Global
+        // and consults them after the Java capability checks.
         session.hook(Settings.Global.class, "getString", chain -> {
             Object key = HookValues.arg(chain, 1);
             if (key instanceof String) {
                 String strKey = (String) key;
                 if (isSafeBlacklistKey(strKey, shoulderEnabled, comboEnabled,
-                        superResolutionUnlimited, vibrationUnlimited, globalBlacklistBypass)) {
+                        superResolutionUnlimited, vibrationUnlimited,
+                        audioEqualizerAllGames, globalBlacklistBypass)) {
                     session.log("GAME_ASSIST_GLOBAL_BLACKLIST_BYPASSED key=" + key);
                     return "";
                 }
@@ -226,250 +235,65 @@ public final class GameAssistAdapter implements HostAdapter {
 
         Class<?> qsTile = session.findOptionalClass("cn.nubia.gameassist.common.QSTile");
         if (qsTile != null) {
+            // SuperResolutionTile, SoundEffectTile, and RangeLineTile all call
+            // super.S() / super.a0() / super.c0() first, which overwrites r (mIsGameScene)
+            // and s (mCurPackage) from SystemMgr. Repair r/s immediately after super runs
+            // so subclass checks see valid game-scene state even for non-GameSpace apps.
             session.hook(qsTile, "S", chain -> {
                 Object res = chain.proceed();
                 Object owner = chain.getThisObject();
                 HookValues.writeField(owner, Boolean.TRUE, "r", "mIsGameScene");
+                if (shouldForceTileGameContext(owner, shoulderEnabled,
+                        superResolutionUnlimited, audioEqualizerAllGames)) {
+                    ensureTilePackage(session, owner);
+                }
                 return res;
             });
+            session.hook(qsTile, "a0", chain -> {
+                Object res = chain.proceed();
+                Object owner = chain.getThisObject();
+                if (shouldForceTileGameContext(owner, shoulderEnabled,
+                        superResolutionUnlimited, audioEqualizerAllGames)) {
+                    HookValues.writeField(owner, Boolean.TRUE, "r", "mIsGameScene");
+                    ensureTilePackage(session, owner);
+                }
+                return res;
+            });
+            Class<?> qsState = session.findOptionalClass("cn.nubia.gameassist.common.QSTile$State");
+            if (qsState != null) {
+                session.hookStructural(qsTile, new String[]{"c0"},
+                        void.class, Boolean.FALSE, chain -> {
+                            Object res = chain.proceed();
+                            Object owner = chain.getThisObject();
+                            if (shouldForceTileGameContext(owner, shoulderEnabled,
+                                    superResolutionUnlimited, audioEqualizerAllGames)) {
+                                HookValues.writeField(owner, Boolean.TRUE, "r", "mIsGameScene");
+                                ensureTilePackage(session, owner);
+                            }
+                            return res;
+                        }, qsState, Object.class);
+            }
         }
-        if (superResolutionUnlimited) {
-            try {
-                Class<?> sysProp = Class.forName("android.os.SystemProperties");
-                java.lang.reflect.Method setMethod = sysProp.getMethod("set", String.class, String.class);
-                setMethod.invoke(null, "vendor.gpp.allgame.enable", "1");
-            } catch (Throwable ignored) {
-            }
 
-            // Prevent writing null / empty string to game_gfrc_mode to avoid wiping active game configs
-            session.hook(Settings.Global.class, "putString", chain -> {
-                Object key = HookValues.arg(chain, 1);
-                Object value = HookValues.arg(chain, 2);
-                if ("game_gfrc_mode".equals(key) && (value == null || "".equals(value))) {
-                    if (HookValues.stackContains("SuperResolutionViewController")) {
-                        session.log("GAME_ASSIST_PREVENT_WIPING_GFRC_MODE");
-                        return Boolean.FALSE;
-                    }
-                }
-                return chain.proceed();
-            }, android.content.ContentResolver.class, String.class, String.class);
-
-            Class<?> performance = session.findOptionalClass(
-                    "cn.nubia.gameassist.performance.PerformanceModeController");
-
-            Class<?> superResolution = session.findOptionalClass(
-                    "cn.nubia.plugin.superresolution.SuperResolutionViewController");
-            if (superResolution != null) {
-                // The service packs interpolation in the tens digit and
-                // super-resolution in the ones digit. E() stores those digits
-                // as j/k, while G() uses j for imageQuality and k for
-                // frameRate. Remap the capability at this boundary so the
-                // controller does not clamp a selected frameRate_ultra back
-                // to frameRate_super.
-                session.hook(superResolution, "E", chain -> {
-                    int capability = HookValues.intArg(chain, 0, 0);
-                    int expanded = GfrcCapabilityPolicy.forGameAssistController(capability);
-                    if (expanded == capability) {
-                        return chain.proceed();
-                    }
-                    session.log("GAME_ASSIST_GFRC_CONTROLLER_CAP_REMAP from="
-                            + capability + " to=" + expanded);
-                    return HookValues.proceedWithArgument(chain, 0, expanded);
-                }, int.class);
-                // G() can be reached later from the settings observer with
-                // cached j/k values and without another E() call. Keep both
-                // exposed controller tiers available on that path as well.
-                session.hook(superResolution, "G", chain -> {
-                    Object owner = chain.getThisObject();
-                    HookValues.writeField(owner, 2, "j");
-                    HookValues.writeField(owner, 2, "k");
-                    return chain.proceed();
-                }, String.class, String.class);
-
-                // x(package, value) is the final package/value gate used when SuperResolution settings are applied
-                session.hook(superResolution, "x", chain -> {
-                    Object value = HookValues.arg(chain, 1);
-                    if ("0".equals(value)) {
-                        return Boolean.FALSE;
-                    }
-                    return Boolean.TRUE;
-                }, String.class, String.class);
-
-                // u(mode) and h(mode) auto-disable super resolution / interpolation if performance mode != 3
-                session.hook(superResolution, "u", chain -> Boolean.FALSE, int.class);
-                session.hook(superResolution, "h", chain -> Boolean.FALSE, int.class);
-
-                // Block silent auto-disable from onGameStart / performance mode callbacks, while allowing explicit user toggle
-                session.hook(superResolution, "K", chain -> {
-                    Object pkgObj = HookValues.arg(chain, 0);
-                    Object enableObj = HookValues.arg(chain, 1);
-                    if (Boolean.FALSE.equals(enableObj)) {
-                        if (HookValues.stackContains("PerformanceMode")
-                                || HookValues.stackContains("checkGameMode")
-                                || HookValues.stackContainsMethod("onGameStart")
-                                || HookValues.stackContainsMethod("i")) {
-                            session.log("GAME_ASSIST_SUPER_RESOLUTION_AUTO_DISABLE_BLOCKED");
-                            return null;
-                        }
-                    } else if (Boolean.TRUE.equals(enableObj) && pkgObj instanceof String) {
-                        String pkg = (String) pkgObj;
-                        applyGameMasoProperties(pkg);
-                        Object ctx = HookValues.readField(chain.getThisObject(), "c", "mContext");
-                        if (ctx instanceof Context) {
-                            syncGfrcModeSettings((Context) ctx, pkg);
-                        }
-                    }
-                    return chain.proceed();
-                }, String.class, boolean.class);
-
-                // On game start, ensure MASO properties & GFRC settings are active
-                session.hook(superResolution, "onGameStart", chain -> {
-                    Object owner = chain.getThisObject();
-                    Object ctx = HookValues.readField(owner, "c", "mContext");
+        if (audioEqualizerAllGames) {
+            Class<?> soundEffectTile = session.findOptionalClass(
+                    "cn.nubia.gameassist.plugin.tiles.SoundEffectTile");
+            if (soundEffectTile != null) {
+                session.hook(soundEffectTile, "a0", chain -> {
+                    int depth = IN_FREEFORM_BYPASS.get();
+                    IN_FREEFORM_BYPASS.set(depth + 1);
                     try {
-                        Class<?> sysMgr = session.findOptionalClass("com.zte.gameassist.common.SystemMgr");
-                        if (sysMgr != null) {
-                            Object pkg = sysMgr.getMethod("v").invoke(null);
-                            if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                                applyGameMasoProperties((String) pkg);
-                                if (ctx instanceof Context) {
-                                    syncGfrcModeSettings((Context) ctx, (String) pkg);
-                                }
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                    return chain.proceed();
+                        return chain.proceed();
+                    } finally {
+                        IN_FREEFORM_BYPASS.set(depth);
+                    }
                 });
+                session.log("GAME_ASSIST_AUDIO_EQUALIZER_TILE_HOOKED");
             }
+        }
 
-            Class<?> trigger = session.findOptionalClass(
-                    "com.zte.performance.mindsync.MindSyncManager$Trigger");
-            if (trigger != null) {
-                session.hook(trigger, "getGfrcCapByPkg", chain -> {
-                    Object pkg = HookValues.arg(chain, 0);
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                    }
-                    Object original = chain.proceed();
-                    int capability = original instanceof Integer ? (Integer) original : 0;
-                    return GfrcCapabilityPolicy.includeUltraModes(capability);
-                }, String.class);
-            }
-
-            Class<?> pluginUtils = session.findOptionalClass(
-                    "cn.nubia.gameassist.plugin.PluginUtils");
-            if (pluginUtils != null) {
-                session.hook(pluginUtils, "e", chain -> {
-                    Object pkg = HookValues.arg(chain, 0);
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                        Object ctx = HookValues.readField(chain.getThisObject(), "a", "mContext");
-                        if (ctx instanceof Context) {
-                            syncGfrcModeSettings((Context) ctx, (String) pkg);
-                        }
-                    }
-                    Object original = chain.proceed();
-                    int capability = original instanceof Integer ? (Integer) original : 0;
-                    return GfrcCapabilityPolicy.includeUltraModes(capability);
-                }, String.class);
-                session.hook(pluginUtils, "d", chain -> {
-                    Object cap = HookValues.arg(chain, 1);
-                    if (cap instanceof Integer && ((Integer) cap) == 0) {
-                        // Prevent clearing game from game_gfrc_mode
-                        return null;
-                    }
-                    return chain.proceed();
-                }, String.class, int.class);
-                session.hook(pluginUtils, "p", chain -> Boolean.TRUE, String.class);
-            }
-
-            // Hook SuperResolutionTile and SuperResolutionOldTile to ensure mIsGameScene is true, package is set,
-            // and MASO properties & settings are synced when user interacts with the tile.
-            Class<?> superResTile = session.findOptionalClass(
-                    "cn.nubia.gameassist.plugin.tiles.SuperResolutionTile");
-            if (superResTile != null) {
-                session.hook(superResTile, "S", chain -> {
-                    Object owner = chain.getThisObject();
-                    HookValues.writeField(owner, Boolean.TRUE, "r", "mIsGameScene");
-                    Object pkg = HookValues.readField(owner, "s", "mCurPackage");
-                    if (pkg == null || "".equals(pkg)) {
-                        try {
-                            Class<?> systemMgr = session.findOptionalClass("com.zte.gameassist.common.SystemMgr");
-                            if (systemMgr != null) {
-                                pkg = systemMgr.getMethod("v").invoke(null);
-                                if (pkg == null) {
-                                    pkg = systemMgr.getMethod("t").invoke(null);
-                                }
-                                if (pkg != null) {
-                                    HookValues.writeField(owner, pkg, "s", "mCurPackage");
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                        Object ctx = HookValues.readField(owner, "i", "mContext");
-                        if (ctx instanceof Context) {
-                            syncGfrcModeSettings((Context) ctx, (String) pkg);
-                        }
-                    }
-                    return chain.proceed();
-                });
-            }
-            Class<?> superResOldTile = session.findOptionalClass(
-                    "cn.nubia.gameassist.plugin.tiles.SuperResolutionOldTile");
-            if (superResOldTile != null) {
-                session.hook(superResOldTile, "S", chain -> {
-                    Object owner = chain.getThisObject();
-                    HookValues.writeField(owner, Boolean.TRUE, "r", "mIsGameScene");
-                    Object pkg = HookValues.readField(owner, "s", "mCurPackage");
-                    if (pkg == null || "".equals(pkg)) {
-                        try {
-                            Class<?> systemMgr = session.findOptionalClass("com.zte.gameassist.common.SystemMgr");
-                            if (systemMgr != null) {
-                                pkg = systemMgr.getMethod("v").invoke(null);
-                                if (pkg == null) {
-                                    pkg = systemMgr.getMethod("t").invoke(null);
-                                }
-                                if (pkg != null) {
-                                    HookValues.writeField(owner, pkg, "s", "mCurPackage");
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                        Object ctx = HookValues.readField(owner, "i", "mContext");
-                        if (ctx instanceof Context) {
-                            syncGfrcModeSettings((Context) ctx, (String) pkg);
-                        }
-                    }
-                    return chain.proceed();
-                });
-            }
-
-            // SuperResolutionTile.S() refuses to enter the OEM enable path while low_power is set
-            session.hook(Settings.Global.class, "getInt", chain -> {
-                Object key = HookValues.arg(chain, 1);
-                if ("low_power".equals(key)
-                        && (HookValues.stackContains("SuperResolutionTile") || HookValues.stackContains("SuperResolutionOldTile"))
-                        && HookValues.stackContainsMethod("S")) {
-                    return 0;
-                }
-                return chain.proceed();
-            }, android.content.ContentResolver.class, String.class, int.class);
-
-            if (performance != null) {
-                session.hook(performance, "getPerformanceMode", chain -> {
-                    if (HookValues.arg(chain, 0) instanceof String
-                            && (HookValues.stackContains("SuperResolutionTile") || HookValues.stackContains("SuperResolutionOldTile"))
-                            && HookValues.stackContainsMethod("S")) {
-                        return 3;
-                    }
-                    return chain.proceed();
-                }, String.class);
-            }
-            session.log("GAME_SUPER_RESOLUTION_ALL_APPS_ENABLED");
+        if (superResolutionUnlimited) {
+            installSuperResolutionHooks(session);
         }
 
         // Utils.k() builds the source tile list and calls the private
@@ -479,19 +303,30 @@ public final class GameAssistAdapter implements HostAdapter {
         Class<?> utils = session.findOptionalClass(
                 "cn.nubia.gameassist.utils.Utils");
         if (utils != null) {
-            session.hook(utils, "d", chain -> {
-                Object result = chain.proceed();
-                if (!(result instanceof List)) {
-                    return result;
-                }
-                ArrayList<Object> entries = new ArrayList<>((List<?>) result);
-                addFeatureEntry(entries, "range_line", shoulderEnabled);
-                addFeatureEntry(entries, "operation_devices", shoulderEnabled);
-                addFeatureEntry(entries, "keylink", comboEnabled);
-                addFeatureEntry(entries, "vibrate", vibrationUnlimited);
-                addFeatureEntry(entries, "super_resolution", superResolutionUnlimited);
-                return entries;
-            }, ArrayList.class);
+            session.hookStructural(utils, new String[]{"d"},
+                    ArrayList.class, Boolean.TRUE, chain -> {
+                        Object result = chain.proceed();
+                        if (!(result instanceof List)) {
+                            return result;
+                        }
+                        ArrayList<Object> entries = new ArrayList<>((List<?>) result);
+                        addFeatureEntry(entries, "range_line", shoulderEnabled);
+                        addFeatureEntry(entries, "operation_devices", shoulderEnabled);
+                        addFeatureEntry(entries, "keylink", comboEnabled);
+                        addFeatureEntry(entries, "vibrate", vibrationUnlimited);
+                        addFeatureEntry(entries, "super_resolution", superResolutionUnlimited);
+                        addFeatureEntry(entries, "sound_effect", audioEqualizerAllGames);
+                        return entries;
+                    }, ArrayList.class);
+            if (audioEqualizerAllGames) {
+                // Utils.F() is isHideSound(), which checks AudioManager.isDtsESupportedForUid(uid)
+                // via Utils.B(Context, int) and hides "sound_effect" for games not on a DTS deep-buffer track.
+                session.hook(utils, "F", chain -> Boolean.FALSE);
+                session.hookStructural(utils, new String[]{"B"},
+                        Boolean.class, Boolean.TRUE, chain -> Boolean.TRUE,
+                        Context.class, int.class);
+                session.log("GAME_ASSIST_AUDIO_EQUALIZER_DTS_GATE_BYPASSED");
+            }
             if (shoulderEnabled) {
                 // The stock Utils.L() is the final hide-key decision used by
                 // SubViewController.  Its built-in package list contains
@@ -510,10 +345,9 @@ public final class GameAssistAdapter implements HostAdapter {
                 }, String.class);
                 session.log("GAME_ASSIST_SHOULDER_ENTRY_VISIBILITY_REPAIRED");
             }
-            if (superResolutionUnlimited) {
+            if (superResolutionUnlimited || audioEqualizerAllGames) {
                 session.hook(utils, "P", chain -> {
-                    if ((HookValues.stackContains("SuperResolutionTile") || HookValues.stackContains("SuperResolutionOldTile"))
-                            && HookValues.stackContainsMethod("S")) {
+                    if (IN_SR_TILE_ACTION.get() > 0 || IN_FREEFORM_BYPASS.get() > 0) {
                         return Boolean.FALSE;
                     }
                     return chain.proceed();
@@ -564,8 +398,10 @@ public final class GameAssistAdapter implements HostAdapter {
                 session.hook(zteFeature, "isSupportGameVoiceAssist", chain -> Boolean.TRUE);
                 session.log("GAME_ASSIST_VOICE_FEATURE_GATES_ENABLED");
             }
-            if (soundUnfreeze) {
-                session.hook(zteFeature, "isSupportSoundProbe", chain -> Boolean.TRUE);
+            if (soundUnfreeze || audioEqualizerAllGames) {
+                if (soundUnfreeze) {
+                    session.hook(zteFeature, "isSupportSoundProbe", chain -> Boolean.TRUE);
+                }
                 session.hook(zteFeature, "isSupportAudioEqualizer", chain -> Boolean.TRUE);
                 session.log("GAME_ASSIST_SOUND_FEATURE_GATES_ENABLED");
             }
@@ -589,19 +425,28 @@ public final class GameAssistAdapter implements HostAdapter {
         session.hook(pluginConfig, "d", chain -> {
             Object feature = HookValues.arg(chain, 1);
             if (globalBlacklistBypass || isSafeFeature(feature, shoulderEnabled, comboEnabled,
-                    superResolutionUnlimited, vibrationUnlimited)) {
+                    superResolutionUnlimited, vibrationUnlimited, audioEqualizerAllGames)) {
                 session.log("GAME_ASSIST_PLUGIN_BLACKLIST_BYPASSED feature=" + feature);
                 return new String[0];
             }
             return chain.proceed();
         }, Context.class, String.class);
+        if (audioEqualizerAllGames) {
+            // PluginConfig.i(Context, String) reads game_assist_white_list_<feature>.
+            session.hook(pluginConfig, "i", chain -> {
+                if ("sound_effect".equals(HookValues.arg(chain, 1))) {
+                    return new String[0];
+                }
+                return chain.proceed();
+            }, Context.class, String.class);
+        }
         // l() is the capability decision used by g() to build the floating
         // panel tile list. It is separate from f0(), which represents the
         // current package's tile state. Preserve explicit OEM off switches.
         session.hook(pluginConfig, "l", chain -> {
             Object feature = HookValues.arg(chain, 1);
             if (!isSafeFeature(feature, shoulderEnabled, comboEnabled,
-                    superResolutionUnlimited, vibrationUnlimited)) {
+                    superResolutionUnlimited, vibrationUnlimited, audioEqualizerAllGames)) {
                 return chain.proceed();
             }
             if ("range_line".equals(feature)) {
@@ -615,7 +460,7 @@ public final class GameAssistAdapter implements HostAdapter {
             return Boolean.TRUE;
         }, Context.class, String.class, String.class);
         // A few builds cache g() before the first l() evaluation. Ensure the
-        // three requested tile specs are present without changing their on/off
+        // requested tile specs are present without changing their on/off
         // state or bypassing an explicit plugin disable switch.
         session.hook(pluginConfig, "g", chain -> {
             Object result = chain.proceed();
@@ -630,6 +475,8 @@ public final class GameAssistAdapter implements HostAdapter {
             addUiEntry(entries, (Context) context, "vibrate", vibrationUnlimited);
             addUiEntry(entries, (Context) context, "super_resolution",
                     superResolutionUnlimited);
+            addUiEntry(entries, (Context) context, "sound_effect",
+                    audioEqualizerAllGames);
             return entries;
         }, Context.class);
         session.log("GAME_ASSIST_SAFE_ENTRY_HOOKS_INSTALLED");
@@ -750,7 +597,7 @@ public final class GameAssistAdapter implements HostAdapter {
     private static boolean isSafeBlacklistKey(
             String key, boolean shoulderEnabled, boolean comboEnabled,
             boolean superResolutionEnabled, boolean vibrationEnabled,
-            boolean globalBlacklistBypass) {
+            boolean audioEqualizerAllGames, boolean globalBlacklistBypass) {
         if (globalBlacklistBypass && key.startsWith("game_assist_black_list_")) {
             return true;
         }
@@ -766,12 +613,18 @@ public final class GameAssistAdapter implements HostAdapter {
                 && superResolutionEnabled) {
             return true;
         }
+        if (("game_assist_black_list_sound_effect".equals(key)
+                || "game_assist_white_list_sound_effect".equals(key))
+                && audioEqualizerAllGames) {
+            return true;
+        }
         return "game_assist_black_list_vibrate".equals(key) && vibrationEnabled;
     }
 
     private static boolean isSafeFeature(
             Object feature, boolean shoulderEnabled, boolean comboEnabled,
-            boolean superResolutionEnabled, boolean vibrationEnabled) {
+            boolean superResolutionEnabled, boolean vibrationEnabled,
+            boolean audioEqualizerAllGames) {
         if (!(feature instanceof String)) {
             return false;
         }
@@ -785,48 +638,465 @@ public final class GameAssistAdapter implements HostAdapter {
         if ("vibrate".equals(value)) {
             return vibrationEnabled;
         }
+        if ("sound_effect".equals(value)) {
+            return audioEqualizerAllGames;
+        }
         return ("super_resolution".equals(value) || "super_resolution_old".equals(value))
                 && superResolutionEnabled;
     }
 
-    public static void applyGameMasoProperties(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return;
+    /**
+     * Deterministic, race-free GFRC super-resolution & frame-rate hooks.
+     *
+     * Leaves SuperResolutionViewController as the sole writer of Settings.Global.game_gfrc_mode
+     * (no competing syncGfrcModeSettings writes), synchronizes SuperResolutionTypeDataManager,
+     * prevents f8564m from staying stuck true, binds SystemMgr.v() to the target game package
+     * during controller/settings operations, and handles first-open/origin states cleanly.
+     */
+    private static void installSuperResolutionHooks(HookSession session) {
         try {
             Class<?> sysProp = Class.forName("android.os.SystemProperties");
-            java.lang.reflect.Method setMethod = sysProp.getMethod("set", String.class, String.class);
-            java.lang.reflect.Method getMethod = sysProp.getMethod("get", String.class, String.class);
-
+            Method setMethod = sysProp.getMethod("set", String.class, String.class);
             setMethod.invoke(null, "vendor.gpp.allgame.enable", "1");
+        } catch (Throwable ignored) {
+        }
 
-            String suffix = pkg.length() > 25 ? pkg.substring(pkg.length() - 25) : pkg;
-            setMethod.invoke(null, "persist.maso." + suffix, "2");
+        // Prevent GameAssist from wiping game_gfrc_mode to null/empty on game start.
+        session.hook(Settings.Global.class, "putString", chain -> {
+            Object key = HookValues.arg(chain, 1);
+            Object value = HookValues.arg(chain, 2);
+            if ("game_gfrc_mode".equals(key) && (value == null || "".equals(value))) {
+                session.log("GAME_ASSIST_PREVENT_WIPING_GFRC_MODE");
+                return Boolean.FALSE;
+            }
+            return chain.proceed();
+        }, android.content.ContentResolver.class, String.class, String.class);
 
-            String currentMagic = (String) getMethod.invoke(null, "persist.magic.super.resolution", "");
-            if (currentMagic == null || !currentMagic.contains(pkg + ":")) {
-                String newMagic = (currentMagic == null || currentMagic.isEmpty()) ? (pkg + ":2,") : (currentMagic + pkg + ":2,");
-                setMethod.invoke(null, "persist.magic.super.resolution", newMagic);
+        // Bind SystemMgr.v() to the explicit target game package while inside GFRC controller
+        // or settings-window operations, preventing transient dialogs/overlays from corrupting
+        // the package key used to read/write imageQuality & frameRate.
+        Class<?> systemMgr = session.findOptionalClass("com.zte.gameassist.common.SystemMgr");
+        if (systemMgr != null) {
+            session.hook(systemMgr, "v", chain -> {
+                String pinned = ACTIVE_SR_PACKAGE.get();
+                if (pinned != null && !pinned.isEmpty()) {
+                    return pinned;
+                }
+                Object orig = chain.proceed();
+                if (orig instanceof String && !((String) orig).isEmpty()) {
+                    return orig;
+                }
+                Object fallback = invokeStaticNoArg(systemMgr, "t");
+                return fallback instanceof String ? fallback : orig;
+            });
+        }
+
+        // Synchronize SuperResolutionTypeDataManager and normalize null quality/frameRate values
+        // to eliminate ConcurrentModificationException (between MainLooper ContentObserver and
+        // TileThread) and NPEs when only one of imageQuality/frameRate was saved.
+        Class<?> typeDataMgr = session.findOptionalClass(
+                "cn.nubia.plugin.superresolution.SuperResolutionTypeDataManager");
+        if (typeDataMgr != null) {
+            session.hookStructural(typeDataMgr, new String[]{"d"},
+                    String.class, Boolean.FALSE, chain -> {
+                        Object owner = chain.getThisObject();
+                        Object result;
+                        synchronized (owner) {
+                            result = chain.proceed();
+                        }
+                        if (result == null) {
+                            Object key = HookValues.arg(chain, 1);
+                            return "imageQuality".equals(key) ? "origin" : "frameRate_origin";
+                        }
+                        return result;
+                    }, String.class, String.class);
+            session.hookStructural(typeDataMgr, new String[]{"h"},
+                    void.class, Boolean.FALSE, chain -> {
+                        Object owner = chain.getThisObject();
+                        synchronized (owner) {
+                            return chain.proceed();
+                        }
+                    }, String.class, String.class, String.class);
+            session.hook(typeDataMgr, "g", chain -> {
+                Object owner = chain.getThisObject();
+                synchronized (owner) {
+                    Object res = chain.proceed();
+                    Object list = HookValues.readFieldByType(owner, List.class, "a");
+                    if (list == null) {
+                        HookValues.writeFieldByType(owner, new ArrayList<>(), List.class, "a");
+                    }
+                    return res;
+                }
+            });
+            session.hook(typeDataMgr, "i", chain -> {
+                Object owner = chain.getThisObject();
+                synchronized (owner) {
+                    return chain.proceed();
+                }
+            });
+        }
+
+        Class<?> superResolution = session.findOptionalClass(
+                "cn.nubia.plugin.superresolution.SuperResolutionViewController");
+        if (superResolution != null) {
+            // 1. E(int): normalize capability to expose all tiers (22) and bind package if empty.
+            session.hookStructural(superResolution, new String[]{"E"},
+                    void.class, Boolean.FALSE, chain -> {
+                        int capability = HookValues.intArg(chain, 0, 0);
+                        int expanded = GfrcCapabilityPolicy.forGameAssistController(capability);
+                        String fallbackPkg = resolveGamePackage(session);
+                        String prev = ACTIVE_SR_PACKAGE.get();
+                        if ((prev == null || prev.isEmpty()) && fallbackPkg != null) {
+                            ACTIVE_SR_PACKAGE.set(fallbackPkg);
+                        }
+                        try {
+                            if (expanded == capability) {
+                                return chain.proceed();
+                            }
+                            return HookValues.proceedWithArgument(chain, 0, expanded);
+                        } finally {
+                            ACTIVE_SR_PACKAGE.set(prev);
+                        }
+                    }, int.class);
+
+            // 2. D(String): ContentObserver parser; always reset boolean guard field m in finally
+            // so a transient exception can never freeze G() for the rest of the process lifetime.
+            session.hook(superResolution, "D", chain -> {
+                Object owner = chain.getThisObject();
+                int depth = IN_GFRC_OBSERVER.get();
+                IN_GFRC_OBSERVER.set(depth + 1);
+                try {
+                    return chain.proceed();
+                } finally {
+                    IN_GFRC_OBSERVER.set(depth);
+                    if (depth == 0) {
+                        HookValues.writeFieldByType(owner, Boolean.FALSE, boolean.class, "m");
+                    }
+                }
+            }, String.class);
+
+            // 3. G(String, String): settings writer; keep j=2, k=2, ensure persisted data is
+            // loaded, clear stale observer guard m when invoked outside ContentObserver, and
+            // pin SystemMgr.v() to arg0 (target pkg).
+            session.hookStructural(superResolution, new String[]{"G"},
+                    void.class, Boolean.FALSE, chain -> {
+                        Object owner = chain.getThisObject();
+                        setControllerCapFields(owner, 2, 2);
+                        ensureTypeDataLoaded(session);
+                        if (IN_GFRC_OBSERVER.get() == 0) {
+                            HookValues.writeFieldByType(owner, Boolean.FALSE, boolean.class, "m");
+                        }
+                        String pkg = HookValues.stringArg(chain, 0);
+                        return runWithPinnedPackage(pkg, chain::proceed);
+                    }, String.class, String.class);
+
+            // 4. x(String, String): switch-digit parser; treat 1 and 6 (TGPA) as ON,
+            // but keep 0 and 8 (thermal shutoff) as OFF so we do not fight Cube in a loop.
+            session.hookStructural(superResolution, new String[]{"x"},
+                    boolean.class, Boolean.FALSE, chain -> {
+                        Object value = HookValues.arg(chain, 1);
+                        return "1".equals(value) || "6".equals(value);
+                    }, String.class, String.class);
+
+            // 5. u(int): eco/balance performance-mode auto-disable check -> always false.
+            session.hookStructural(superResolution, new String[]{"u"},
+                    boolean.class, Boolean.TRUE, chain -> Boolean.FALSE, int.class);
+
+            // 6. B(String): toggle-ON entry; if both imageQuality & frameRate are still origin
+            // (w() == true), open the settings window I(pkg) instead of letting K(pkg, true)
+            // silently drop the enable request.
+            session.hook(superResolution, "B", chain -> {
+                Object owner = chain.getThisObject();
+                String pkg = HookValues.stringArg(chain, 0);
+                ensureTypeDataLoaded(session);
+                return runWithPinnedPackage(pkg, () -> {
+                    boolean firstOpen = Boolean.TRUE.equals(HookValues.invoke(owner, "v", pkg));
+                    boolean bothOrigin = HookValues.invokeBoolean(owner, "w");
+                    if (firstOpen || bothOrigin) {
+                        HookValues.invoke(owner, "I", pkg);
+                        return null;
+                    }
+                    return chain.proceed();
+                });
+            }, String.class);
+
+            // 7. F(String): first-open tracker -> pin target package so w() checks the right pkg.
+            session.hook(superResolution, "F", chain -> {
+                String pkg = HookValues.stringArg(chain, 0);
+                return runWithPinnedPackage(pkg, chain::proceed);
+            }, String.class);
+
+            // 8. K(String, boolean): enable/disable apply -> block only explicit PerformanceMode
+            // or onGameStart auto-disable (never single-letter stack checks), and pin package.
+            session.hookStructural(superResolution, new String[]{"K"},
+                    void.class, Boolean.FALSE, chain -> {
+                        String pkg = HookValues.stringArg(chain, 0);
+                        Object enableObj = HookValues.arg(chain, 1);
+                        if (Boolean.FALSE.equals(enableObj)
+                                && (HookValues.stackContains("PerformanceMode")
+                                || HookValues.stackContainsMethod("onGameStart"))) {
+                            session.log("GAME_ASSIST_SUPER_RESOLUTION_AUTO_DISABLE_BLOCKED");
+                            return null;
+                        }
+                        ensureTypeDataLoaded(session);
+                        return runWithPinnedPackage(pkg, chain::proceed);
+                    }, String.class, boolean.class);
+
+            // 9. onGameStart / onGameUpdate: ensure SystemMgr.v() resolves cleanly on game switches.
+            session.hook(superResolution, "onGameStart", chain -> {
+                String pkg = resolveGamePackage(session);
+                return runWithPinnedPackage(pkg, chain::proceed);
+            });
+            if (!session.findMethods(superResolution, "onGameUpdate").isEmpty()) {
+                session.hook(superResolution, "onGameUpdate", chain -> {
+                    Object res = chain.proceed();
+                    String pkg = resolveGamePackage(session);
+                    runWithPinnedPackage(pkg, () -> {
+                        HookValues.invokeNoArg(chain.getThisObject(), "onGameStart");
+                        return null;
+                    });
+                    return res;
+                });
+            }
+        }
+
+        // Bind target package in SuperResolutionSettingWindowManager.v(String) & r(View)
+        // so selecting quality/frameRate always reads and writes the exact target game package.
+        Class<?> settingWindowMgr = session.findOptionalClass(
+                "cn.nubia.plugin.superresolution.SuperResolutionSettingWindowManager");
+        if (settingWindowMgr != null) {
+            session.hook(settingWindowMgr, "v", chain -> {
+                String pkg = HookValues.stringArg(chain, 0);
+                ensureTypeDataLoaded(session);
+                return runWithPinnedPackage(pkg, chain::proceed);
+            }, String.class);
+            session.hookStructural(settingWindowMgr, new String[]{"r"},
+                    void.class, Boolean.FALSE, chain -> {
+                        Object pkgObj = HookValues.readField(chain.getThisObject(), "o");
+                        String pkg = pkgObj instanceof String ? (String) pkgObj : null;
+                        return runWithPinnedPackage(pkg, chain::proceed);
+                    }, View.class);
+        }
+
+        Class<?> trigger = session.findOptionalClass(
+                "com.zte.performance.mindsync.MindSyncManager$Trigger");
+        if (trigger != null) {
+            session.hook(trigger, "getGfrcCapByPkg", chain -> {
+                Object original = chain.proceed();
+                int capability = original instanceof Integer ? (Integer) original : 0;
+                return GfrcCapabilityPolicy.includeUltraModes(capability);
+            }, String.class);
+        }
+
+        Class<?> pluginUtils = session.findOptionalClass(
+                "cn.nubia.gameassist.plugin.PluginUtils");
+        if (pluginUtils != null) {
+            session.hookStructural(pluginUtils, new String[]{"e"},
+                    int.class, Boolean.FALSE, chain -> {
+                        Object original = chain.proceed();
+                        int capability = original instanceof Integer ? (Integer) original : 0;
+                        return GfrcCapabilityPolicy.includeUltraModes(capability);
+                    }, String.class);
+            session.hookStructural(pluginUtils, new String[]{"d"},
+                    void.class, Boolean.FALSE, chain -> {
+                        Object cap = HookValues.arg(chain, 1);
+                        if (cap instanceof Integer && ((Integer) cap) == 0) {
+                            return null;
+                        }
+                        return chain.proceed();
+                    }, String.class, int.class);
+            session.hookStructural(pluginUtils, new String[]{"p"},
+                    boolean.class, Boolean.FALSE, chain -> Boolean.TRUE, String.class);
+        }
+
+        hookSuperResolutionTileActions(session,
+                "cn.nubia.gameassist.plugin.tiles.SuperResolutionTile");
+        hookSuperResolutionTileActions(session,
+                "cn.nubia.gameassist.plugin.tiles.SuperResolutionOldTile");
+
+        // Bypass low_power and performance-mode gates strictly during SuperResolutionTile
+        // S() / a0() / l0() actions via ThreadLocal (no fragile stack-trace checks).
+        session.hook(Settings.Global.class, "getInt", chain -> {
+            if (IN_SR_TILE_ACTION.get() > 0 && "low_power".equals(HookValues.arg(chain, 1))) {
+                return 0;
+            }
+            return chain.proceed();
+        }, android.content.ContentResolver.class, String.class, int.class);
+
+        Class<?> performance = session.findOptionalClass(
+                "cn.nubia.gameassist.performance.PerformanceModeController");
+        if (performance != null) {
+            session.hook(performance, "getPerformanceMode", chain -> {
+                if (IN_SR_TILE_ACTION.get() > 0 && HookValues.arg(chain, 0) instanceof String) {
+                    return 3;
+                }
+                return chain.proceed();
+            }, String.class);
+        }
+        session.log("GAME_SUPER_RESOLUTION_ALL_APPS_ENABLED");
+    }
+
+    private static void hookSuperResolutionTileActions(HookSession session, String className) {
+        Class<?> tileClass = session.findOptionalClass(className);
+        if (tileClass == null) {
+            return;
+        }
+        HookSession.HookCallback wrapAction = chain -> {
+            int depth = IN_SR_TILE_ACTION.get();
+            IN_SR_TILE_ACTION.set(depth + 1);
+            try {
+                return chain.proceed();
+            } finally {
+                IN_SR_TILE_ACTION.set(depth);
+            }
+        };
+        session.hook(tileClass, "S", wrapAction);
+        session.hook(tileClass, "a0", wrapAction);
+        if (!session.findMethods(tileClass, "l0").isEmpty()) {
+            session.hook(tileClass, "l0", wrapAction);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingSupplier {
+        Object get() throws Throwable;
+    }
+
+    private static Object runWithPinnedPackage(String pkg, ThrowingSupplier action) throws Throwable {
+        if (pkg == null || pkg.isEmpty()) {
+            return action.get();
+        }
+        String previous = ACTIVE_SR_PACKAGE.get();
+        ACTIVE_SR_PACKAGE.set(pkg);
+        try {
+            return action.get();
+        } finally {
+            ACTIVE_SR_PACKAGE.set(previous);
+        }
+    }
+
+    private static boolean shouldForceTileGameContext(
+            Object owner,
+            boolean shoulderEnabled,
+            boolean superResolutionUnlimited,
+            boolean audioEqualizerAllGames
+    ) {
+        if (owner == null) {
+            return false;
+        }
+        String name = owner.getClass().getName();
+        if (superResolutionUnlimited
+                && (name.endsWith(".SuperResolutionTile") || name.endsWith(".SuperResolutionOldTile"))) {
+            return true;
+        }
+        if (audioEqualizerAllGames && name.endsWith(".SoundEffectTile")) {
+            return true;
+        }
+        return shoulderEnabled && name.endsWith(".RangeLineTile");
+    }
+
+    private static void ensureTilePackage(HookSession session, Object owner) {
+        Object pkg = HookValues.readField(owner, "s", "mCurPackage");
+        if (pkg instanceof String && !((String) pkg).isEmpty()) {
+            return;
+        }
+        String resolved = resolveGamePackage(session);
+        if (resolved == null || resolved.isEmpty()) {
+            Object ctxObj = HookValues.readField(owner, "i", "mContext");
+            if (ctxObj instanceof Context) {
+                try {
+                    resolved = Settings.Global.getString(
+                            ((Context) ctxObj).getContentResolver(), "nubia_redmagic_game_type");
+                    if (resolved == null || resolved.isEmpty()) {
+                        resolved = Settings.Global.getString(
+                                ((Context) ctxObj).getContentResolver(), "performance_mode_package");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (resolved != null && !resolved.isEmpty()) {
+            HookValues.writeField(owner, resolved, "s", "mCurPackage");
+        }
+    }
+
+    private static Object invokeStaticNoArg(Class<?> type, String... names) {
+        Method method = HookValues.findNoArgMethod(type, names);
+        if (method == null) {
+            return null;
+        }
+        try {
+            return method.invoke(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveGamePackage(HookSession session) {
+        Class<?> systemMgr = session.findOptionalClass("com.zte.gameassist.common.SystemMgr");
+        if (systemMgr == null) {
+            return null;
+        }
+        try {
+            Object pkg = systemMgr.getMethod("t").invoke(null);
+            if (pkg instanceof String && !((String) pkg).isEmpty()
+                    && !"cn.nubia.gameassist".equals(pkg)) {
+                return (String) pkg;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object pkg = systemMgr.getMethod("v").invoke(null);
+            if (pkg instanceof String && !((String) pkg).isEmpty()
+                    && !"cn.nubia.gameassist".equals(pkg)) {
+                return (String) pkg;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void ensureTypeDataLoaded(HookSession session) {
+        Class<?> typeDataMgr = session.findOptionalClass(
+                "cn.nubia.plugin.superresolution.SuperResolutionTypeDataManager");
+        if (typeDataMgr == null) {
+            return;
+        }
+        try {
+            Method getInstance = session.findStructuralMethod(
+                    typeDataMgr, new String[]{"c"}, typeDataMgr, Boolean.TRUE);
+            Object instance = getInstance == null ? null : getInstance.invoke(null);
+            if (instance == null) {
+                return;
+            }
+            synchronized (instance) {
+                Object list = HookValues.readFieldByType(instance, List.class, "a");
+                if (!(list instanceof List) || ((List<?>) list).isEmpty()) {
+                    HookValues.invokeNoArg(instance, "g");
+                }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    public static void syncGfrcModeSettings(Context context, String pkg) {
-        if (context == null || pkg == null || pkg.isEmpty()) return;
+    private static void setControllerCapFields(Object controller, int imageCap, int frameCap) {
+        if (controller == null) {
+            return;
+        }
+        boolean wroteJ = HookValues.writeField(controller, imageCap, "j");
+        boolean wroteK = HookValues.writeField(controller, frameCap, "k");
+        if (wroteJ && wroteK) {
+            return;
+        }
+        // Structural fallback: set all non-static int fields on SuperResolutionViewController.
         try {
-            android.content.ContentResolver resolver = context.getContentResolver();
-            String gfrcMode = Settings.Global.getString(resolver, "game_gfrc_mode");
-            if (gfrcMode == null || !gfrcMode.contains(pkg + "+")) {
-                String entry = pkg + "+221";
-                String newGfrc = (gfrcMode == null || gfrcMode.isEmpty()) ? entry : (gfrcMode + "," + entry);
-                Settings.Global.putString(resolver, "game_gfrc_mode", newGfrc);
-            }
-            String suffix = pkg.length() > 25 ? pkg.substring(pkg.length() - 25) : pkg;
-            String masoKey = "persist.maso." + suffix;
-            String switchKey = Settings.Global.getString(resolver, "super_resolution_switch_key");
-            if (switchKey == null || (!switchKey.contains(masoKey) && !switchKey.contains(pkg))) {
-                String entry = masoKey + ":2,";
-                String newSwitch = (switchKey == null || switchKey.isEmpty()) ? entry : (switchKey + entry);
-                Settings.Global.putString(resolver, "super_resolution_switch_key", newSwitch);
+            int idx = 0;
+            for (Field f : controller.getClass().getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
+                    f.setAccessible(true);
+                    f.setInt(controller, idx == 0 ? imageCap : frameCap);
+                    idx++;
+                }
             }
         } catch (Throwable ignored) {
         }

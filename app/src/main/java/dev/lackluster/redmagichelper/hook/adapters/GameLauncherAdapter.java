@@ -27,10 +27,12 @@ public final class GameLauncherAdapter implements HostAdapter {
         boolean superResolutionEnabled = session.config().gameSuperResolutionUnlimitedApps();
         boolean suppressSuperResolutionToasts = session.config().getBoolean(
                 "game_super_resolution_suppress_toasts", false);
+        boolean audioEqualizerAllGames = session.config().gameAudioEqualizerAllGames();
         boolean forceOverlay = session.config().getBoolean("game_force_overlay_capability", false);
         if (!shoulderEnabled && !comboEnabled && !superResolutionEnabled && !forceOverlay
                 && !globalBlacklistBypass
-                && !suppressSuperResolutionToasts) {
+                && !suppressSuperResolutionToasts
+                && !audioEqualizerAllGames) {
             session.log("GAME_FEATURES_DISABLED");
             return;
         }
@@ -132,7 +134,7 @@ public final class GameLauncherAdapter implements HostAdapter {
 
         if (!"cn.nubia.gamehelperline".equals(session.packageName())) {
             installSafeEntryHooks(session, shoulderEnabled, comboEnabled, comboSpeedEnabled,
-                    superResolutionEnabled, forceOverlay, globalBlacklistBypass);
+                    superResolutionEnabled, audioEqualizerAllGames, forceOverlay, globalBlacklistBypass);
             session.log("GAME_LAUNCHER_SAFE_ENTRY_HOOKS_INSTALLED");
         }
     }
@@ -140,6 +142,7 @@ public final class GameLauncherAdapter implements HostAdapter {
     private static void installSafeEntryHooks(
             HookSession session, boolean shoulderEnabled, boolean comboEnabled,
             boolean comboSpeedEnabled, boolean superResolutionEnabled,
+            boolean audioEqualizerAllGames,
             boolean forceOverlay, boolean globalBlacklistBypass) {
         Class<?> featureUtil = session.findOptionalClass(
                 "cn.nubia.common.util.FeatureUtil");
@@ -185,17 +188,26 @@ public final class GameLauncherAdapter implements HostAdapter {
                 return result;
             }, String.class);
             session.hook(superResolution, "openSuperResolution", chain -> {
-                Object ctx = HookValues.arg(chain, 0);
+                // SuperResolutionHelper in GameLauncher handles legacy MASO only.
+                // Do not write game_gfrc_mode here; GFRC is managed solely by
+                // SuperResolutionViewController in GameAssist and Cube_GfrcModeCtrl.
                 Object pkg = HookValues.arg(chain, 1);
                 if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                    GameAssistAdapter.applyGameMasoProperties((String) pkg);
-                    if (ctx instanceof Context) {
-                        GameAssistAdapter.syncGfrcModeSettings((Context) ctx, (String) pkg);
-                    }
+                    applyLegacyMasoProperties((String) pkg);
                 }
                 return chain.proceed();
             }, Context.class, String.class, int.class);
             session.log("GAME_SUPER_RESOLUTION_ALL_APPS_ENABLED");
+        }
+
+        if (audioEqualizerAllGames) {
+            Class<?> cpUtils = session.findOptionalClass(
+                    "cn.nubia.gamelauncher.gamecontrolpanel.utils.Utils");
+            if (cpUtils != null) {
+                session.hook(cpUtils, "isDtsSupportedForUid",
+                        chain -> Boolean.TRUE, Context.class, int.class);
+            }
+            session.log("GAME_LAUNCHER_AUDIO_EQUALIZER_ALL_GAMES_ENABLED");
         }
 
         Class<?> tgkHelper = session.findOptionalClass("cn.nubia.tgk.TgkHelper");
@@ -251,13 +263,22 @@ public final class GameLauncherAdapter implements HostAdapter {
                 Object key = HookValues.arg(chain, 1);
                 if (key instanceof String && isSafeEntryFeature(
                         (String) key, shoulderEnabled, comboEnabled, superResolutionEnabled,
-                        globalBlacklistBypass)) {
-                    return globalBlacklistBypass
+                        audioEqualizerAllGames, globalBlacklistBypass)) {
+                    return (globalBlacklistBypass || (audioEqualizerAllGames && "sound_effect".equals(key)))
                             ? emptyBlacklistLike(result)
                             : HookValues.removeKnownPackages(result);
                 }
                 return result;
             }, Context.class, String.class);
+            if (audioEqualizerAllGames) {
+                session.hook(pluginConfig, "getWhiteList", chain -> {
+                    Object key = HookValues.arg(chain, 1);
+                    if ("sound_effect".equals(key)) {
+                        return emptyBlacklistLike(chain.proceed());
+                    }
+                    return chain.proceed();
+                }, Context.class, String.class);
+            }
         }
 
         if (comboSpeedEnabled) {
@@ -301,7 +322,8 @@ public final class GameLauncherAdapter implements HostAdapter {
 
     private static boolean isSafeEntryFeature(
             String feature, boolean shoulderEnabled, boolean comboEnabled,
-            boolean superResolutionEnabled, boolean globalBlacklistBypass) {
+            boolean superResolutionEnabled, boolean audioEqualizerAllGames,
+            boolean globalBlacklistBypass) {
         if (globalBlacklistBypass) {
             return true;
         }
@@ -311,9 +333,29 @@ public final class GameLauncherAdapter implements HostAdapter {
         if ("keylink".equals(feature) || "touch_long_keylink_point".equals(feature)) {
             return comboEnabled;
         }
+        if ("sound_effect".equals(feature)) {
+            return audioEqualizerAllGames;
+        }
         return superResolutionEnabled
                 && ("super_resolution".equals(feature)
                 || "super_resolution_old".equals(feature));
+    }
+
+    private static void applyLegacyMasoProperties(String pkg) {
+        try {
+            Class<?> sysProp = Class.forName("android.os.SystemProperties");
+            Method setMethod = sysProp.getMethod("set", String.class, String.class);
+            Method getMethod = sysProp.getMethod("get", String.class, String.class);
+            String suffix = pkg.length() > 25 ? pkg.substring(pkg.length() - 25) : pkg;
+            setMethod.invoke(null, "persist.maso." + suffix, "2");
+            String currentMagic = (String) getMethod.invoke(null, "persist.magic.super.resolution", "");
+            if (currentMagic == null || !currentMagic.contains(pkg + ":")) {
+                String newMagic = (currentMagic == null || currentMagic.isEmpty())
+                        ? (pkg + ":2,") : (currentMagic + pkg + ":2,");
+                setMethod.invoke(null, "persist.magic.super.resolution", newMagic);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static Object emptyBlacklistLike(Object value) {

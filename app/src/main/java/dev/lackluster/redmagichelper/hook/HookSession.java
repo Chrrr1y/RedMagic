@@ -33,7 +33,8 @@ public final class HookSession {
     private final ClassLoader classLoader;
     private final ApplicationInfo applicationInfo;
     private final ModuleConfig config;
-    private final List<XposedInterface.HookHandle> handles = new ArrayList<>();
+    private final List<XposedInterface.HookHandle> handles =
+            Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger installedHooks = new AtomicInteger();
     private final AtomicInteger missingCapabilities = new AtomicInteger();
     private final AtomicInteger failedHooks = new AtomicInteger();
@@ -243,6 +244,111 @@ public final class HookSession {
         }
     }
 
+    /**
+     * Resolves an obfuscated method by checking known candidate names first, then
+     * falling back to the unique concrete declared method matching the return type,
+     * static modifier, and exact parameter signature.
+     */
+    public Method findStructuralMethod(
+            Class<?> type,
+            String[] preferredNames,
+            Class<?> returnType,
+            Boolean mustBeStatic,
+            Class<?>... exactParameters
+    ) {
+        if (type == null) {
+            return null;
+        }
+        if (preferredNames != null) {
+            for (String name : preferredNames) {
+                if (name == null || name.isEmpty()) {
+                    continue;
+                }
+                List<Method> methods = findMethods(type, name, exactParameters);
+                for (Method method : methods) {
+                    if (matchesSignature(method, returnType, mustBeStatic, exactParameters)) {
+                        return method;
+                    }
+                }
+            }
+        }
+        return findUniqueMethod(type, returnType, mustBeStatic, exactParameters);
+    }
+
+    public Method findUniqueMethod(
+            Class<?> type,
+            Class<?> returnType,
+            Boolean mustBeStatic,
+            Class<?>... exactParameters
+    ) {
+        if (type == null) {
+            return null;
+        }
+        List<Method> matches = new ArrayList<>();
+        try {
+            for (Method method : type.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()
+                        || Modifier.isAbstract(method.getModifiers())) {
+                    continue;
+                }
+                if (matchesSignature(method, returnType, mustBeStatic, exactParameters)) {
+                    matches.add(method);
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
+    }
+
+    public Method hookStructural(
+            Class<?> type,
+            String[] preferredNames,
+            Class<?> returnType,
+            Boolean mustBeStatic,
+            HookCallback callback,
+            Class<?>... exactParameters
+    ) {
+        Method method = findStructuralMethod(
+                type, preferredNames, returnType, mustBeStatic, exactParameters);
+        if (method != null) {
+            hook(method, callback);
+        } else if (type != null) {
+            logMissingMethod(type,
+                    preferredNames != null && preferredNames.length > 0
+                            ? preferredNames : new String[]{"<structural>"},
+                    exactParameters);
+        }
+        return method;
+    }
+
+    private static boolean matchesSignature(
+            Method method,
+            Class<?> returnType,
+            Boolean mustBeStatic,
+            Class<?>... exactParameters
+    ) {
+        if (Modifier.isAbstract(method.getModifiers())) {
+            return false;
+        }
+        if (mustBeStatic != null && Modifier.isStatic(method.getModifiers()) != mustBeStatic.booleanValue()) {
+            return false;
+        }
+        if (returnType != null && !isParameterCompatible(method.getReturnType(), returnType)) {
+            return false;
+        }
+        Class<?>[] actual = method.getParameterTypes();
+        if (actual.length != exactParameters.length) {
+            return false;
+        }
+        for (int i = 0; i < actual.length; i++) {
+            if (!isParameterCompatible(actual[i], exactParameters[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void logMissingMethod(
             Class<?> type,
             String[] methodNames,
@@ -413,14 +519,18 @@ public final class HookSession {
     }
 
     public void unhookAll() {
-        for (XposedInterface.HookHandle handle : handles) {
+        List<XposedInterface.HookHandle> snapshot;
+        synchronized (handles) {
+            snapshot = new ArrayList<>(handles);
+            handles.clear();
+        }
+        for (XposedInterface.HookHandle handle : snapshot) {
             try {
                 handle.unhook();
             } catch (Throwable error) {
                 recordFailure("UNHOOK_FAILED", error);
             }
         }
-        handles.clear();
     }
 
     private static boolean isParameterCompatible(Class<?> actual, Class<?> requested) {
@@ -464,9 +574,9 @@ public final class HookSession {
         return null;
     }
 
-    public void trySyncConfigFromProvider(android.content.Context context) {
+    public boolean trySyncConfigFromProvider(android.content.Context context) {
         if (context == null || config == null) {
-            return;
+            return false;
         }
         try {
             android.os.Bundle res = context.getContentResolver().call(
@@ -476,11 +586,12 @@ public final class HookSession {
                     null
             );
             if (res != null) {
-                config.updateFromProvider(res);
+                return config.updateFromProvider(res);
             }
         } catch (Throwable t) {
             HookLog.error(packageName, "CONFIG_SYNC_FROM_PROVIDER_FAIL", t);
         }
+        return false;
     }
 
     private static String typeName(Class<?> type) {

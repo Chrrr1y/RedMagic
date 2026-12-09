@@ -6,7 +6,6 @@ import android.content.pm.ApplicationInfo;
 import java.lang.reflect.Method;
 
 import dev.lackluster.redmagichelper.config.ModuleConfig;
-import dev.lackluster.redmagichelper.hook.adapters.BrowserAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.DoubleAppAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.FanAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.GameAssistAdapter;
@@ -47,6 +46,8 @@ public final class HookEntry extends XposedModule {
     private volatile ApplicationInfo lastApplicationInfo;
     private volatile String installedPackageName;
     private volatile ClassLoader installedClassLoader;
+    private volatile HookSession activeSession;
+    private volatile HookSession syncSession;
 
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
@@ -93,6 +94,8 @@ public final class HookEntry extends XposedModule {
         }
         installedPackageName = null;
         installedClassLoader = null;
+        activeSession = null;
+        syncSession = null;
         refreshPreferences();
         Object saved = param.getSavedInstanceState();
         if (saved instanceof Object[]) {
@@ -172,17 +175,23 @@ public final class HookEntry extends XposedModule {
             return;
         }
 
+        if (!"android".equals(packageName)) {
+            trySyncCurrentApplicationConfig(packageName, current);
+        }
+
         HookSession session = new HookSession(this, packageName, classLoader, info, current);
         try {
             if (!"android".equals(packageName)) {
-                installConfigProviderSync(session);
+                installConfigProviderSync(packageName, classLoader, info, current);
             }
             adapter.install(session);
+            activeSession = session;
             installedPackageName = packageName;
             installedClassLoader = classLoader;
         } catch (Throwable error) {
             session.recordFailure("ADAPTER_FAILED", error);
             session.unhookAll();
+            activeSession = null;
             installedPackageName = null;
             installedClassLoader = null;
         } finally {
@@ -190,28 +199,84 @@ public final class HookEntry extends XposedModule {
         }
     }
 
-    private void installConfigProviderSync(HookSession session) {
+    private void trySyncCurrentApplicationConfig(String packageName, ModuleConfig current) {
         try {
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             Method m = atClass.getMethod("currentApplication");
             Object app = m.invoke(null);
             if (app instanceof android.content.Context) {
-                session.trySyncConfigFromProvider((android.content.Context) app);
+                HookSession probe = new HookSession(
+                        this, packageName, ((android.content.Context) app).getClassLoader(), null, current);
+                probe.trySyncConfigFromProvider((android.content.Context) app);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        }
+    }
 
-        Class<?> appClass = session.findOptionalClass("android.app.Application");
+    private synchronized void reinstallAfterConfigSync(
+            String packageName,
+            ClassLoader classLoader,
+            ApplicationInfo info,
+            ModuleConfig current
+    ) {
+        if (current == null || !current.enabled()) {
+            if (activeSession != null) {
+                activeSession.unhookAll();
+                activeSession = null;
+            }
+            return;
+        }
+        HostAdapter adapter = adapterFor(packageName);
+        if (adapter == null) {
+            return;
+        }
+        if (activeSession != null) {
+            activeSession.unhookAll();
+            activeSession = null;
+        }
+        HookSession session = new HookSession(this, packageName, classLoader, info, current);
+        try {
+            adapter.install(session);
+            activeSession = session;
+            installedPackageName = packageName;
+            installedClassLoader = classLoader;
+        } catch (Throwable error) {
+            session.recordFailure("ADAPTER_RESYNC_FAILED", error);
+            session.unhookAll();
+            activeSession = null;
+        } finally {
+            session.logScanSummary();
+        }
+    }
+
+    private void installConfigProviderSync(
+            String packageName,
+            ClassLoader classLoader,
+            ApplicationInfo info,
+            ModuleConfig current
+    ) {
+        if (syncSession != null) {
+            return;
+        }
+        HookSession providerSyncSession = new HookSession(this, packageName, classLoader, info, current);
+        Class<?> appClass = providerSyncSession.findOptionalClass("android.app.Application");
         if (appClass != null) {
-            session.hook(appClass, "onCreate", chain -> {
+            providerSyncSession.hook(appClass, "onCreate", chain -> {
                 Object res = chain.proceed();
                 try {
                     Object thiz = chain.getThisObject();
                     if (thiz instanceof android.content.Context) {
-                        session.trySyncConfigFromProvider((android.content.Context) thiz);
+                        boolean changed = providerSyncSession.trySyncConfigFromProvider(
+                                (android.content.Context) thiz);
+                        if (changed) {
+                            reinstallAfterConfigSync(packageName, classLoader, info, current);
+                        }
                     }
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                }
                 return res;
             });
+            syncSession = providerSyncSession;
         }
     }
 
@@ -287,8 +352,6 @@ public final class HookEntry extends XposedModule {
                 return new GameLabAdapter();
             case "com.zte.recommend":
                 return new RecommendAdapter();
-            case "cn.nubia.browser":
-                return new BrowserAdapter();
             default:
                 return null;
         }

@@ -1,5 +1,10 @@
 package dev.lackluster.redmagichelper.hook.adapters;
 
+import android.content.Context;
+import android.os.Bundle;
+import android.provider.Settings;
+
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Set;
@@ -18,6 +23,10 @@ public final class SystemServerAdapter implements HostAdapter {
             "cn.nubia.server.cube.datacenter.f0";
     private static final String CUBE_SYSTEM_SERVICE_CLASS =
             "cn.nubia.server.cube.CubeService";
+    private static final ThreadLocal<Integer> IN_INTERP_REFRESH_EVENT =
+            ThreadLocal.withInitial(() -> 0);
+    private static final ThreadLocal<Context> ACTIVE_GFRC_CTRL_CONTEXT =
+            new ThreadLocal<>();
 
     @Override
     public void install(HookSession session) {
@@ -147,60 +156,91 @@ public final class SystemServerAdapter implements HostAdapter {
             }
         }
 
-        if (session.config().gameSuperResolutionUnlimitedApps()) {
-            try {
-                Class<?> sysProp = Class.forName("android.os.SystemProperties");
-                java.lang.reflect.Method setMethod = sysProp.getMethod("set", String.class, String.class);
-                setMethod.invoke(null, "vendor.gpp.allgame.enable", "1");
-            } catch (Throwable ignored) {
-            }
+        boolean superResolutionUnlimited = session.config().gameSuperResolutionUnlimitedApps();
+        if (superResolutionUnlimited) {
+            setSystemProperty("vendor.gpp.allgame.enable", "1");
+            setSystemProperty("vendor.gpp.dynamic.settings.enable", "1");
+
+            // 1. Framework client wrapper.
             Class<?> trigger = session.findOptionalClass(
                     "com.zte.performance.mindsync.MindSyncManager$Trigger");
             if (trigger != null) {
                 session.hook(trigger, "getGfrcCapByPkg", chain -> {
-                    Object pkg = HookValues.arg(chain, 0);
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                    }
                     Object original = chain.proceed();
                     int capability = original instanceof Integer ? (Integer) original : 0;
                     return GfrcCapabilityPolicy.includeUltraModes(capability);
                 }, String.class);
             }
-            Class<?> cubeE = session.findOptionalClass("cn.nubia.server.cube.cpuperf.E");
-            if (cubeE != null) {
-                session.hook(cubeE, "getGfrcCapByPkg", chain -> {
-                    Object pkg = HookValues.arg(chain, 0);
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
-                    }
+
+            // 2. Actual Binder endpoint in services.jar (always loaded at boot,
+            // immune to cubeserver.jar dynamic loading and R8 class renames).
+            Class<?> mindSyncStub = session.findOptionalClass(
+                    "com.android.server.am.MindSyncService$1");
+            if (mindSyncStub != null) {
+                session.hook(mindSyncStub, "getGfrcCapByPkg", chain -> {
                     Object original = chain.proceed();
                     int capability = original instanceof Integer ? (Integer) original : 0;
                     return GfrcCapabilityPolicy.includeUltraModes(capability);
                 }, String.class);
             }
-            Class<?> cubeN = session.findOptionalClass("cn.nubia.server.cube.plugs.N");
-            if (cubeN != null) {
-                session.hook(cubeN, "j", chain -> {
-                    Object pkg = HookValues.arg(chain, 0);
-                    if (pkg instanceof String && !((String) pkg).isEmpty()) {
-                        applyGameMasoProperties((String) pkg);
+
+            // 3. Allow ScreenRefreshRateController to switch to 120Hz/144Hz for
+            // frame interpolation even when the app is not in GameDetector's list.
+            Class<?> refreshRateCtrl = session.findOptionalClass(
+                    "com.android.server.am.ScreenRefreshRateController");
+            if (refreshRateCtrl != null) {
+                session.hook(refreshRateCtrl, "processInterpEvent", chain -> {
+                    int interp = HookValues.intArg(chain, 1, 0);
+                    if (interp <= 0) {
+                        return chain.proceed();
                     }
-                    Object original = chain.proceed();
-                    int capability = original instanceof Integer ? (Integer) original : 0;
-                    return GfrcCapabilityPolicy.includeUltraModes(capability);
+                    int depth = IN_INTERP_REFRESH_EVENT.get();
+                    IN_INTERP_REFRESH_EVENT.set(depth + 1);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        IN_INTERP_REFRESH_EVENT.set(depth);
+                    }
+                }, String.class, int.class);
+                session.hook(refreshRateCtrl, "isGameApp", chain -> {
+                    if (IN_INTERP_REFRESH_EVENT.get() > 0) {
+                        return Boolean.TRUE;
+                    }
+                    return chain.proceed();
                 }, String.class);
             }
+
+            // 4. Prevent Cube_GfrcModeCtrl (N.noteResumingActivityEvent / onWindowFreeToFull)
+            // from calling disableGfrcAsync() on apps not registered in GameLauncher whenever
+            // the app has an active enabled entry in Settings.Global.game_gfrc_mode.
+            Class<?> gameDetector = session.findOptionalClass(
+                    "com.android.server.scene.GameDetector");
+            if (gameDetector != null) {
+                session.hook(gameDetector, "isInGameLauncher", chain -> {
+                    Object orig = chain.proceed();
+                    if (Boolean.TRUE.equals(orig)) {
+                        return Boolean.TRUE;
+                    }
+                    Context gfrcCtx = ACTIVE_GFRC_CTRL_CONTEXT.get();
+                    if (gfrcCtx != null) {
+                        String pkg = HookValues.stringArg(chain, 0);
+                        if (hasActiveGfrcSetting(gfrcCtx, pkg)) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                    return orig;
+                }, String.class);
+            }
+
             session.log("SYSTEM_SERVER_SUPER_RESOLUTION_ALL_APPS_ENABLED");
-        } else {
-            try {
-                Class<?> sysProp = Class.forName("android.os.SystemProperties");
-                java.lang.reflect.Method setMethod = sysProp.getMethod("set", String.class, String.class);
-                setMethod.invoke(null, "vendor.gpp.allgame.enable", "0");
-            } catch (Throwable ignored) {
-            }
+        } else if (session.config().hasRemotePreferences()) {
+            setSystemProperty("vendor.gpp.allgame.enable", "0");
         }
-        installSm8750GfrcInputLimitHook(session);
+
+        // cubeserver.jar is loaded dynamically when SystemServiceManager starts CubeService.
+        // Defer ALL Cube GFRC hooks (capability E/N, resume gate N, and SM8750 input limit f0)
+        // through this single CubeService start hook.
+        installCubeServerHooks(session, superResolutionUnlimited);
 
         boolean gameOverlayAllowed = session.config().getBoolean(
                 "game_force_overlay_capability", false);
@@ -284,23 +324,11 @@ public final class SystemServerAdapter implements HostAdapter {
         }
     }
 
-    public static void applyGameMasoProperties(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return;
+    private static void setSystemProperty(String key, String value) {
         try {
             Class<?> sysProp = Class.forName("android.os.SystemProperties");
-            java.lang.reflect.Method setMethod = sysProp.getMethod("set", String.class, String.class);
-            java.lang.reflect.Method getMethod = sysProp.getMethod("get", String.class, String.class);
-
-            setMethod.invoke(null, "vendor.gpp.allgame.enable", "1");
-
-            String suffix = pkg.length() > 25 ? pkg.substring(pkg.length() - 25) : pkg;
-            setMethod.invoke(null, "persist.maso." + suffix, "2");
-
-            String currentMagic = (String) getMethod.invoke(null, "persist.magic.super.resolution", "");
-            if (currentMagic == null || !currentMagic.contains(pkg + ":")) {
-                String newMagic = (currentMagic == null || currentMagic.isEmpty()) ? (pkg + ":2,") : (currentMagic + pkg + ":2,");
-                setMethod.invoke(null, "persist.magic.super.resolution", newMagic);
-            }
+            Method setMethod = sysProp.getMethod("set", String.class, String.class);
+            setMethod.invoke(null, key, value);
         } catch (Throwable ignored) {
         }
     }
@@ -316,20 +344,61 @@ public final class SystemServerAdapter implements HostAdapter {
         }
     }
 
-    private static void installSm8750GfrcInputLimitHook(HookSession session) {
+    /**
+     * Checks whether pkg currently has an active (enabled + non-zero upscale or interp) entry
+     * in Settings.Global.game_gfrc_mode, matching Cube_GfrcModeCtrl's exact digit decoding.
+     */
+    private static boolean hasActiveGfrcSetting(Context context, String pkg) {
+        if (context == null || pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        try {
+            String raw = Settings.Global.getString(context.getContentResolver(), "game_gfrc_mode");
+            if (raw == null || raw.isEmpty() || !raw.contains(pkg)) {
+                return false;
+            }
+            for (String entry : raw.split(",")) {
+                if (entry == null) {
+                    continue;
+                }
+                String trimmed = entry.trim();
+                int plus = trimmed.indexOf('+');
+                if (plus <= 0 || !pkg.equals(trimmed.substring(0, plus).trim())) {
+                    continue;
+                }
+                int code = Integer.parseInt(trimmed.substring(plus + 1).trim());
+                int rawSwitch = code % 10;
+                int enabled = rawSwitch >= 8 ? rawSwitch - 8
+                        : (rawSwitch >= 5 ? rawSwitch - 5 : rawSwitch);
+                int interp = (code / 10) % 10;
+                int upscale = (code / 100) % 10;
+                return enabled == 1 && (interp != 0 || upscale != 0);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void installCubeServerHooks(
+            HookSession session,
+            boolean superResolutionUnlimited
+    ) {
         String socModel = readSystemProperty("ro.soc.model");
-        if (!"SM8750".equals(socModel)) {
+        boolean needSm8750Limit = "SM8750".equals(socModel);
+        if (!superResolutionUnlimited && !needSm8750Limit) {
             return;
         }
 
-        AtomicBoolean installed = new AtomicBoolean();
-        Class<?> gfrcData = session.findOptionalClass(GFRC_DATA_CONTROLLER_CLASS);
-        if (gfrcData != null) {
-            installSm8750GfrcInputLimitHook(session, gfrcData, socModel, installed);
+        AtomicBoolean cubeHooksInstalled = new AtomicBoolean();
+        Class<?> cubeService = session.findOptionalClass(CUBE_SYSTEM_SERVICE_CLASS);
+        if (cubeService != null) {
+            installCubeHooksWithClassLoader(
+                    session, cubeService, cubeService.getClassLoader(),
+                    superResolutionUnlimited, socModel, cubeHooksInstalled);
             return;
         }
 
-        session.log("SYSTEM_SERVER_GFRC_DATA_CLASS_DEFERRED_UNTIL_CUBE_START");
+        session.log("SYSTEM_SERVER_CUBE_HOOKS_DEFERRED_UNTIL_CUBE_START");
         Class<?> serviceManager = session.findOptionalClass(
                 "com.android.server.SystemServiceManager");
         if (serviceManager == null) {
@@ -341,41 +410,170 @@ public final class SystemServerAdapter implements HostAdapter {
             Object result = chain.proceed();
             if (!(serviceArg instanceof Class<?>)
                     || !CUBE_SYSTEM_SERVICE_CLASS.equals(((Class<?>) serviceArg).getName())
-                    || installed.get()) {
+                    || cubeHooksInstalled.get()) {
                 return result;
             }
 
-            ClassLoader cubeClassLoader = ((Class<?>) serviceArg).getClassLoader();
+            Class<?> loadedCubeService = (Class<?>) serviceArg;
+            ClassLoader cubeClassLoader = loadedCubeService.getClassLoader();
             if (cubeClassLoader == null) {
                 cubeClassLoader = session.classLoader();
             }
-            try {
-                Class<?> lateGfrcData = Class.forName(
-                        GFRC_DATA_CONTROLLER_CLASS, false, cubeClassLoader);
-                installSm8750GfrcInputLimitHook(
-                        session, lateGfrcData, socModel, installed);
-            } catch (Throwable error) {
-                session.log("SYSTEM_SERVER_GFRC_DATA_CLASS_UNAVAILABLE_AFTER_CUBE_START type="
-                        + error.getClass().getSimpleName());
-            }
+            installCubeHooksWithClassLoader(
+                    session, loadedCubeService, cubeClassLoader,
+                    superResolutionUnlimited, socModel, cubeHooksInstalled);
             return result;
         }, Class.class);
         session.log("SYSTEM_SERVER_GFRC_CUBE_START_HOOKED");
     }
 
+    private static void installCubeHooksWithClassLoader(
+            HookSession session,
+            Class<?> cubeServiceClass,
+            ClassLoader cubeClassLoader,
+            boolean superResolutionUnlimited,
+            String socModel,
+            AtomicBoolean installed
+    ) {
+        if (!installed.compareAndSet(false, true)) {
+            return;
+        }
+        if (superResolutionUnlimited) {
+            setSystemProperty("vendor.gpp.allgame.enable", "1");
+            setSystemProperty("vendor.gpp.dynamic.settings.enable", "1");
+
+            // Structurally discover CubeSystemInternal impl (cn.nubia.server.cube.cpuperf.E)
+            // and Cube_GfrcModeCtrl (cn.nubia.server.cube.plugs.N) so R8 renames across OTAs
+            // do not break the hook.
+            Class<?> cubePerfClass = resolveCubePerfClass(cubeServiceClass, cubeClassLoader);
+            if (cubePerfClass != null) {
+                session.hook(cubePerfClass, "getGfrcCapByPkg", chain -> {
+                    Object original = chain.proceed();
+                    int capability = original instanceof Integer ? (Integer) original : 0;
+                    return GfrcCapabilityPolicy.includeUltraModes(capability);
+                }, String.class);
+                session.log("SYSTEM_SERVER_CUBE_PERF_HOOKED class=" + cubePerfClass.getName());
+            }
+
+            Class<?> gfrcCtrlClass = resolveCubeGfrcCtrlClass(cubePerfClass, cubeClassLoader);
+            if (gfrcCtrlClass != null) {
+                // Capability lookup: unique public int(String) method (j in current build).
+                session.hookStructural(gfrcCtrlClass, new String[]{"j"},
+                        int.class, Boolean.FALSE, chain -> {
+                            Object original = chain.proceed();
+                            int capability = original instanceof Integer ? (Integer) original : 0;
+                            return GfrcCapabilityPolicy.includeUltraModes(capability);
+                        }, String.class);
+
+                // Unobfuscated interface callbacks: expose N's Context via ThreadLocal so our
+                // GameDetector.isInGameLauncher hook keeps GFRC alive for non-GameLauncher apps.
+                session.hook(gfrcCtrlClass, "noteResumingActivityEvent", chain -> {
+                    Object ctxObj = HookValues.readFieldByType(
+                            chain.getThisObject(), Context.class, "b");
+                    Context prev = ACTIVE_GFRC_CTRL_CONTEXT.get();
+                    if (ctxObj instanceof Context) {
+                        ACTIVE_GFRC_CTRL_CONTEXT.set((Context) ctxObj);
+                    }
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        ACTIVE_GFRC_CTRL_CONTEXT.set(prev);
+                    }
+                }, Bundle.class);
+
+                session.hook(gfrcCtrlClass, "onWindowFreeToFull", chain -> {
+                    Object ctxObj = HookValues.readFieldByType(
+                            chain.getThisObject(), Context.class, "b");
+                    Context prev = ACTIVE_GFRC_CTRL_CONTEXT.get();
+                    if (ctxObj instanceof Context) {
+                        ACTIVE_GFRC_CTRL_CONTEXT.set((Context) ctxObj);
+                    }
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        ACTIVE_GFRC_CTRL_CONTEXT.set(prev);
+                    }
+                }, int.class, int.class, String.class, String.class);
+
+                session.log("SYSTEM_SERVER_CUBE_GFRC_CTRL_HOOKED class=" + gfrcCtrlClass.getName());
+            }
+        }
+
+        if ("SM8750".equals(socModel)) {
+            try {
+                Class<?> gfrcData = Class.forName(
+                        GFRC_DATA_CONTROLLER_CLASS, false, cubeClassLoader);
+                installSm8750GfrcInputLimitHook(session, gfrcData, socModel);
+            } catch (Throwable error) {
+                session.log("SYSTEM_SERVER_GFRC_DATA_CLASS_UNAVAILABLE_AFTER_CUBE_START type="
+                        + error.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private static Class<?> resolveCubePerfClass(
+            Class<?> cubeServiceClass,
+            ClassLoader cubeClassLoader
+    ) {
+        if (cubeServiceClass != null) {
+            try {
+                Class<?> cubeInternal = Class.forName(
+                        "com.zte.internal.cube.CubeSystemInternal", false, cubeClassLoader);
+                for (Field field : cubeServiceClass.getDeclaredFields()) {
+                    if (cubeInternal.isAssignableFrom(field.getType())
+                            && !field.getType().isInterface()) {
+                        return field.getType();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName("cn.nubia.server.cube.cpuperf.E", false, cubeClassLoader);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Class<?> resolveCubeGfrcCtrlClass(
+            Class<?> cubePerfClass,
+            ClassLoader cubeClassLoader
+    ) {
+        if (cubePerfClass != null) {
+            try {
+                Class<?> commonListener = Class.forName(
+                        "com.android.server.scene.SysInfoUtils$CommonEventListener",
+                        false, cubeClassLoader);
+                Class<?> freeformListener = Class.forName(
+                        "com.android.server.scene.SysInfoUtils$WindowFreeFormEventListener",
+                        false, cubeClassLoader);
+                for (Field field : cubePerfClass.getDeclaredFields()) {
+                    Class<?> fieldType = field.getType();
+                    if (!fieldType.isInterface()
+                            && commonListener.isAssignableFrom(fieldType)
+                            && freeformListener.isAssignableFrom(fieldType)) {
+                        return fieldType;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName("cn.nubia.server.cube.plugs.N", false, cubeClassLoader);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static void installSm8750GfrcInputLimitHook(
             HookSession session,
             Class<?> gfrcData,
-            String socModel,
-            AtomicBoolean installed
+            String socModel
     ) {
         List<Method> methods = session.findMethods(
                 gfrcData, "getData", int.class, String[].class);
         if (methods.isEmpty()) {
             session.log("SYSTEM_SERVER_GFRC_DATA_API_MISSING");
-            return;
-        }
-        if (!installed.compareAndSet(false, true)) {
             return;
         }
         Set<String> loggedPackages = ConcurrentHashMap.newKeySet();

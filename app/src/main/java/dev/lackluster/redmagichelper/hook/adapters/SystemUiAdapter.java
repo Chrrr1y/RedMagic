@@ -1,20 +1,29 @@
 package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
 import android.graphics.Typeface;
+import android.media.session.MediaController;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.RelativeLayout;
 import android.widget.TextClock;
 import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Calendar;
 import java.util.Locale;
@@ -64,8 +73,354 @@ public final class SystemUiAdapter implements HostAdapter {
         if (config.getBoolean("lockscreen_custom_font_switch", false)) {
             installLockScreenClockFont(session);
         }
+        if (config.systemuiUseNativeNotificationIcon()) {
+            installNativeNotificationIcon(session);
+        }
+        if (config.systemuiUseShadeNativeNotificationIcon()) {
+            installShadeNativeNotificationIcon(session);
+        }
+        if (config.systemuiMaterialMediaPlayer()) {
+            installMaterialMediaPlayer(session);
+        }
         installNotificationLimit(session);
         session.log("SYSTEMUI_CAPABILITY_SCAN_COMPLETE");
+    }
+
+    /** Keep the notification's own smallIcon in the status bar & AOD instead of ZTE's themed app icon. */
+    private static void installNativeNotificationIcon(HookSession session) {
+        Class<?> extension = session.findOptionalClass(
+                "com.zte.feature.notification.MfvNotificationExtKt");
+        Class<?> notificationEntry = session.findOptionalClass(
+                "com.android.systemui.statusbar.notification.collection.NotificationEntry");
+        Class<?> statusBarIconView = session.findOptionalClass(
+                "com.android.systemui.statusbar.StatusBarIconView");
+        if (extension == null || notificationEntry == null || statusBarIconView == null) {
+            session.missing("SYSTEMUI_NATIVE_NOTIFICATION_ICON_CLASSES_UNAVAILABLE");
+            return;
+        }
+
+        // 1. Keep incoming Notification.getSmallIcon() instead of NotificationUtil.getAppIcon().
+        session.hook(extension, "mfvDecideSmallIcon",
+                chain -> chain.getArgs().isEmpty() ? chain.proceed() : chain.getArgs().get(0),
+                Icon.class, notificationEntry);
+
+        // 2. Disable ZTE's colored rounded-square badge & 0.875x downscaling.
+        session.hook(extension, "mfvShouldHaveBackground", chain -> Boolean.FALSE, statusBarIconView);
+
+        // 3. Replicate ZTE's CTS branch directly without calling proceed() so ZTE does not
+        // decode launcher icons on the UI thread before we clear them.
+        session.hook(extension, "mfvUpdateBackground", chain -> {
+            Object iconView = HookValues.arg(chain, 0);
+            if (iconView instanceof View) {
+                View view = (View) iconView;
+                if (view.getBackground() != null) {
+                    view.setBackground(null);
+                }
+            }
+            if (iconView != null) {
+                boolean wasAppIcon = HookValues.invokeBoolean(iconView, "getUseAppIcon");
+                if (wasAppIcon) {
+                    HookValues.invoke(iconView, "setUseAppIcon", false);
+                    HookValues.invokeNoArg(iconView, "updateDrawable");
+                }
+            }
+            return iconView;
+        }, statusBarIconView);
+
+        // 4. Restore AOSP DarkIconDispatcher tinting for monochrome icons on light status bars.
+        // Without these two hooks, 3rd-party monochrome smallIcons skip tinting (invisible on white
+        // bars) and all colorized icons stay hardcoded to Color.WHITE (-1).
+        session.hook(extension, "mfvDecideStatusBarNotifIconBeColorized",
+                chain -> HookValues.arg(chain, 0),
+                boolean.class, statusBarIconView);
+
+        session.hook(extension, "mfvDecideStatusBarNotifIconColor",
+                chain -> HookValues.arg(chain, 0),
+                int.class);
+
+        Class<?> iconViewAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.statusbar.StatusBarIconViewAdapt");
+        if (iconViewAdapt != null) {
+            session.hook(iconViewAdapt, "shouldShelfIconNoColorize", chain -> Boolean.FALSE);
+        }
+
+        session.log("SYSTEMUI_NATIVE_NOTIFICATION_ICON_INSTALLED");
+    }
+
+    /**
+     * Keep AOSP's native notification smallIcon in shade/heads-up/group headers instead of
+     * ZTE's launcher icon or colored square badge, while preserving ZTE's icon sizing/margins.
+     */
+    private static void installShadeNativeNotificationIcon(HookSession session) {
+        Class<?> wrapperModule = session.findOptionalClass(
+                "com.zte.feature.notification.module.NotificationViewWrapperModule");
+        Class<?> rowClass = session.findOptionalClass(
+                "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow");
+        if (wrapperModule == null || rowClass == null) {
+            session.missing("SYSTEMUI_SHADE_NATIVE_NOTIFICATION_ICON_UNAVAILABLE");
+            return;
+        }
+
+        session.hook(wrapperModule, "processAppIcon", chain -> {
+            Object moduleObj = chain.getThisObject();
+            Object viewObj = HookValues.arg(chain, 1);
+            boolean isHeaderView = Boolean.TRUE.equals(HookValues.arg(chain, 2));
+            if (!(viewObj instanceof View)) {
+                return null;
+            }
+            View container = (View) viewObj;
+            View iconView = container.findViewById(android.R.id.icon);
+            if (iconView == null) {
+                return null;
+            }
+            iconView.setForceDarkAllowed(false);
+            if (iconView.getBackground() != null) {
+                iconView.setBackground(null);
+            }
+            iconView.setPadding(0, 0, 0, 0);
+
+            int iconSize = HookValues.readIntField(moduleObj, 0, "mHeaderIconSize");
+            int iconMargin = HookValues.readIntField(moduleObj, 0, "mHeaderIconMargin");
+            ViewGroup.LayoutParams lp = iconView.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams && iconSize > 0) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                mlp.width = iconSize;
+                mlp.height = iconSize;
+                Object tag = container.getTag();
+                if (isHeaderView && mlp instanceof RelativeLayout.LayoutParams) {
+                    ((RelativeLayout.LayoutParams) mlp).removeRule(RelativeLayout.CENTER_VERTICAL);
+                    mlp.topMargin = iconMargin;
+                    mlp.leftMargin = iconMargin;
+                } else if (("base".equals(tag) || "headsUp".equals(tag))
+                        && mlp instanceof FrameLayout.LayoutParams) {
+                    ((FrameLayout.LayoutParams) mlp).gravity = Gravity.START | Gravity.TOP;
+                    mlp.topMargin = iconMargin;
+                    mlp.leftMargin = iconMargin;
+                }
+            }
+            return null;
+        }, rowClass, View.class, boolean.class, boolean.class);
+        session.log("SYSTEMUI_SHADE_NATIVE_NOTIFICATION_ICON_INSTALLED");
+    }
+
+    /**
+     * Restore Android's native Material Design UMO media player (R.layout.media_session_view,
+     * SquigglyProgress, dynamic Material You ColorScheme, morphing Play/Pause containers,
+     * ripples & loading shimmer) while keeping ZTE's MediaPageIndicator frame & Live Island safe.
+     */
+    private static void installMaterialMediaPlayer(HookSession session) {
+        int hooked = 0;
+
+        // 1. AOSP Material You card layout & expanded ConstraintSet.
+        // Intentionally do NOT hook MediaCarouselControllerAdapt.getMediaCarouselLayout:
+        // MediaCarouselController expects ZTE's com.zte.qs.MediaPageIndicator and crashes
+        // with ClassCastException if AOSP's media_carousel layout is inflated.
+        Class<?> viewHolderAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.MediaViewHolderAdapt");
+        if (viewHolderAdapt != null) {
+            session.hook(viewHolderAdapt, "getMediaSession",
+                    chain -> HookValues.arg(chain, 0), int.class);
+            hooked++;
+        }
+
+        Class<?> viewControllerAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.MediaViewControllerAdapt");
+        if (viewControllerAdapt != null) {
+            session.hook(viewControllerAdapt, "getExpandedMediaSession",
+                    chain -> HookValues.arg(chain, 0), int.class);
+            hooked++;
+        }
+
+        // 2. Restore SquigglyProgress, output-switcher chip, scrubbing timestamps,
+        // long-press guts, ripples/turbulence animations, and proper action button tinting.
+        Class<?> panelAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.MediaControlPanelAdapt");
+        Class<?> mediaViewHolder = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.view.MediaViewHolder");
+        Class<?> seekBarViewModel = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.viewmodel.SeekBarViewModel");
+        Class<?> scrubbingListener = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.viewmodel.SeekBarViewModel$ScrubbingChangeListener");
+        if (panelAdapt != null) {
+            if (mediaViewHolder != null) {
+                session.hook(panelAdapt, "setSeekBarDrawable", chain -> null, mediaViewHolder);
+                session.hook(panelAdapt, "hideUnusedButton", chain -> null, mediaViewHolder);
+            }
+            if (seekBarViewModel != null && scrubbingListener != null) {
+                session.hook(panelAdapt, "attachPlayer", chain -> null,
+                        seekBarViewModel, scrubbingListener);
+            }
+            session.hook(panelAdapt, "setIconViewDrawable", chain -> null, ImageView.class);
+            session.hook(panelAdapt, "bindScrubbingTime", chain -> null,
+                    TextView.class, TextView.class);
+            session.hook(panelAdapt, "shouldDisableLongClick", chain -> Boolean.FALSE);
+            session.hook(panelAdapt, "shouldBlockOriginalAnimation", chain -> Boolean.FALSE);
+            hooked++;
+        }
+
+        // 3. Restore Material You dynamic album-art ColorSchemeTransition colors.
+        Class<?> colorSchemeAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.ColorSchemeTransitionAdapt");
+        if (colorSchemeAdapt != null) {
+            session.hook(colorSchemeAdapt, "getPlayPauseIconBg",
+                    chain -> HookValues.arg(chain, 0), ColorStateList.class);
+            session.hook(colorSchemeAdapt, "forceSetPlayPauseIconColor",
+                    chain -> HookValues.arg(chain, 0), ColorStateList.class);
+            session.hook(colorSchemeAdapt, "getMediaSessionIconColor",
+                    chain -> HookValues.arg(chain, 0), ColorStateList.class);
+            session.hook(colorSchemeAdapt, "forceNotSetBgColor", chain -> Boolean.FALSE);
+            hooked++;
+        }
+
+        // 4. Restore SeekBar side padding.
+        Class<?> seekBarAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.SeekBarObserverAdapt");
+        if (seekBarAdapt != null) {
+            session.hook(seekBarAdapt, "getSidePadding",
+                    chain -> HookValues.arg(chain, 0), int.class);
+            hooked++;
+        }
+
+        // 5. Restore AOSP morphing Play/Pause icons & container drawables in MediaActionsKt
+        // (ZTE directly patched getStandardAction without a ClassAdaptor).
+        Class<?> mediaActionsKt = session.findOptionalClass(
+                "com.android.systemui.media.controls.domain.pipeline.MediaActionsKt");
+        Class<?> mediaActionClass = session.findOptionalClass(
+                "com.android.systemui.media.controls.shared.model.MediaAction");
+        if (mediaActionsKt != null && mediaActionClass != null) {
+            final Constructor<?> mediaActionCtor = findMediaActionConstructor(mediaActionClass);
+            if (mediaActionCtor != null) {
+                session.hook(mediaActionsKt, "getStandardAction", chain -> {
+                    Object original = chain.proceed();
+                    if (original == null) {
+                        return null;
+                    }
+                    Object ctxObj = HookValues.arg(chain, 0);
+                    long action = HookValues.longArg(chain, 3, 0L);
+                    if (!(ctxObj instanceof Context) || (action != 4L && action != 2L)) {
+                        return original;
+                    }
+                    Context ctx = (Context) ctxObj;
+                    String iconName = (action == 4L) ? "ic_media_play" : "ic_media_pause";
+                    String containerName = (action == 4L)
+                            ? "ic_media_play_container" : "ic_media_pause_container";
+                    int iconId = resolveDrawableId(ctx, iconName);
+                    int containerId = resolveDrawableId(ctx, containerName);
+                    if (iconId == 0 || containerId == 0) {
+                        return original;
+                    }
+                    try {
+                        Drawable icon = ctx.getDrawable(iconId);
+                        Drawable bg = ctx.getDrawable(containerId);
+                        Object runnable = HookValues.invokeNoArg(original, "getAction");
+                        Object desc = HookValues.invokeNoArg(original, "getContentDescription");
+                        return mediaActionCtor.newInstance(
+                                icon, runnable, desc, bg, Integer.valueOf(iconId));
+                    } catch (Throwable ignored) {
+                        return original;
+                    }
+                }, Context.class, MediaController.class, long.class, long.class);
+                hooked++;
+            }
+        }
+
+        // 6. Restore AOSP Prev/Next icons in MediaControlDrawables.
+        Class<?> mediaDrawables = session.findOptionalClass(
+                "com.android.systemui.media.controls.shared.MediaControlDrawables");
+        if (mediaDrawables != null) {
+            session.hook(mediaDrawables, "getNextIcon", chain -> {
+                Object ctxObj = HookValues.arg(chain, 0);
+                if (ctxObj instanceof Context) {
+                    int id = resolveDrawableId((Context) ctxObj, "ic_media_next");
+                    if (id != 0) {
+                        return ((Context) ctxObj).getDrawable(id);
+                    }
+                }
+                return chain.proceed();
+            }, Context.class);
+            session.hook(mediaDrawables, "getPrevIcon", chain -> {
+                Object ctxObj = HookValues.arg(chain, 0);
+                if (ctxObj instanceof Context) {
+                    int id = resolveDrawableId((Context) ctxObj, "ic_media_prev");
+                    if (id != 0) {
+                        return ((Context) ctxObj).getDrawable(id);
+                    }
+                }
+                return chain.proceed();
+            }, Context.class);
+            hooked++;
+        }
+
+        // 7. Restore resume/media3 icon & background hooks, and disable ZTE's custom
+        // NotificationMediaPanel overlay (Live Island uses a separate sibling call and stays intact).
+        Class<?> mediaFeature = session.findOptionalClass(
+                "com.zte.feature.notification.MediaNotificationFeature");
+        if (mediaFeature != null) {
+            session.hook(mediaFeature, "forceNotSetBg",
+                    chain -> HookValues.arg(chain, 0), Drawable.class);
+            session.hook(mediaFeature, "getZtePlayIcon",
+                    chain -> HookValues.arg(chain, 0), int.class);
+            session.hook(mediaFeature, "getZtePauseIcon",
+                    chain -> HookValues.arg(chain, 0), int.class);
+            Class<?> mediaDataClass = session.findOptionalClass(
+                    "com.android.systemui.media.controls.shared.model.MediaData");
+            if (mediaDataClass != null) {
+                session.hook(mediaFeature, "bindPlayer", chain -> null,
+                        mediaDataClass, String.class);
+            }
+            session.hook(mediaFeature, "removePlayer", chain -> null, String.class);
+            hooked++;
+        }
+
+        // 8. Unhide AOSP's MediaContainerView under ZTE_FEATURE_LIVE_ISLAND_FULL_SCREEN
+        // and skip inflating ZTE's duplicate NotificationMediaPanel into NSSL.
+        Class<?> keyguardMediaAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.media.KeyguardMediaControllerAdapt");
+        if (keyguardMediaAdapt != null) {
+            session.hook(keyguardMediaAdapt, "getVisibility",
+                    chain -> HookValues.arg(chain, 0), boolean.class);
+            hooked++;
+        }
+
+        Class<?> nsslAdapt = session.findOptionalClass(
+                "com.zte.adapt.mifavor.notification.NotificationStackScrollLayoutAdapt");
+        if (nsslAdapt != null) {
+            session.hook(nsslAdapt, "inflateNotificationMediaPanel", chain -> null);
+            hooked++;
+        }
+
+        if (hooked == 0) {
+            session.missing("SYSTEMUI_MATERIAL_MEDIA_PLAYER_UNAVAILABLE");
+        } else {
+            session.log("SYSTEMUI_MATERIAL_MEDIA_PLAYER_INSTALLED parts=" + hooked);
+        }
+    }
+
+    private static Constructor<?> findMediaActionConstructor(Class<?> mediaActionClass) {
+        try {
+            Constructor<?> ctor = mediaActionClass.getDeclaredConstructor(
+                    Drawable.class, Runnable.class, CharSequence.class,
+                    Drawable.class, Integer.class);
+            ctor.setAccessible(true);
+            return ctor;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int resolveDrawableId(Context ctx, String name) {
+        if (ctx == null || name == null) {
+            return 0;
+        }
+        try {
+            int id = ctx.getResources().getIdentifier(name, "drawable", ctx.getPackageName());
+            if (id != 0) {
+                return id;
+            }
+            return ctx.getResources().getIdentifier(name, "drawable", "com.android.systemui");
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     private static Typeface sCachedTypeface = null;

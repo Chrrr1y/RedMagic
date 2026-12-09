@@ -24,7 +24,8 @@ final class SuperResolutionToastPolicy {
             String message = readToastText(toast);
             if (isSuperResolutionMessage(message)
                     || HookValues.stackContains(
-                    "SuperResolutionViewController", "SuperResolutionHelper")) {
+                    "SuperResolutionViewController", "SuperResolutionHelper",
+                    "SuperResolutionTile", "SuperResolutionOldTile")) {
                 session.log("GAME_SUPER_RESOLUTION_TOAST_SUPPRESSED message="
                         + summarize(message));
                 return null;

@@ -183,6 +183,82 @@ final class HookValues {
         return value instanceof Boolean ? (Boolean) value : fallback;
     }
 
+    static Field findFieldByType(Class<?> type, Class<?> fieldType, String... preferredNames) {
+        if (type == null || fieldType == null) {
+            return null;
+        }
+        if (preferredNames != null && preferredNames.length > 0) {
+            Field named = findField(type, preferredNames);
+            if (named != null && isParameterCompatible(named.getType(), fieldType)) {
+                return named;
+            }
+        }
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            Field matched = null;
+            int count = 0;
+            try {
+                for (Field field : current.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    if (isParameterCompatible(field.getType(), fieldType)) {
+                        matched = field;
+                        count++;
+                    }
+                }
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (count == 1 && matched != null) {
+                try {
+                    matched.setAccessible(true);
+                } catch (Throwable ignored) {
+                }
+                return matched;
+            }
+        }
+        return null;
+    }
+
+    static Object readFieldByType(Object owner, Class<?> fieldType, String... preferredNames) {
+        if (owner == null) {
+            return null;
+        }
+        try {
+            Field field = findFieldByType(
+                    owner instanceof Class<?> ? (Class<?>) owner : owner.getClass(),
+                    fieldType,
+                    preferredNames);
+            return field == null ? null : field.get(owner instanceof Class<?> ? null : owner);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean writeFieldByType(
+            Object owner,
+            Object value,
+            Class<?> fieldType,
+            String... preferredNames
+    ) {
+        if (owner == null) {
+            return false;
+        }
+        try {
+            Field field = findFieldByType(
+                    owner instanceof Class<?> ? (Class<?>) owner : owner.getClass(),
+                    fieldType,
+                    preferredNames);
+            if (field == null) {
+                return false;
+            }
+            field.set(owner instanceof Class<?> ? null : owner, value);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static Method findNoArgMethod(Object owner, String... names) {
         if (owner == null) {
             return null;

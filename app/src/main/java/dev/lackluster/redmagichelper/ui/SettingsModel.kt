@@ -7,11 +7,6 @@ enum class SettingCategory(
     val summary: String,
     val iconRes: Int
 ) {
-    BROWSER(
-        "浏览器适配",
-        "去除启动广告、默认搜索页与界面精简",
-        R.drawable.ic_launcher_nubrowser
-    ),
     SYSTEM_UI(
         "系统界面",
         "锁屏与息屏时钟、状态栏通知与录屏策略",
@@ -110,26 +105,15 @@ sealed interface SettingItem {
 }
 
 internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
-    SettingCategory.BROWSER to listOf(
-        SettingItem.Toggle("浏览器启动时打开搜索页", "browser_open_search", "启动时默认打开搜索页，支持冷热启动自动重定向到纯净搜索。"),
-        SettingItem.Toggle("跳过浏览器启动广告", "browser_skip_splash", "跳过冷启动开屏欢迎广告及引导页广告。"),
-        SettingItem.Toggle("去除底部视频与资讯", "browser_remove_info_tabs", "彻底移除底部导航栏中的资讯与视频入口，阻止信息流加载。"),
-        SettingItem.Toggle("删除浏览器主页资讯", "browser_remove_homepage_info", "Hook 禁止主页资讯加载和回填，并从视图树移除资讯、热榜与 Active 内容。"),
-        SettingItem.Toggle("删除常用服务与短剧", "browser_slim_mine", "Hook 停止“我的”页常用服务、热门短剧、应用推荐及横幅的业务回调并移除对应视图。"),
-        SettingItem.Toggle("删除搜索页热门短剧", "browser_remove_hot_words", "Hook 清空搜索热榜与推荐数据，并移除猜你想搜、热门短剧及热搜内容节点。"),
-        SettingItem.Toggle("删除搜索框下方快捷图标", "browser_remove_search_shortcuts", "隐藏红魔商城、58同城、问AI、京东、百度搜索快捷入口及页面指示圆点。"),
-        SettingItem.Toggle("删除下载管理下载热榜", "browser_remove_download_hot", "移除下载管理界面侧边的“下载热榜”标签页及下载广告推荐。"),
-        SettingItem.Toggle("删除弹出文件下载推荐", "browser_remove_download_recommend", "在网页下载文件弹出确认框时，删除应用商店劫持推荐与横幅广告，仅保留原网页下载。"),
-        SettingItem.Toggle("NUBIA UI样式", "browser_compose_settings", "使用系统原生 NUBIA UI 规范重塑浏览器设置界面，并保持原生功能与交互同步。"),
-        SettingItem.Toggle("隐藏切换完整功能服务按钮", "browser_hide_switch_model", "在浏览器首页基础模式中隐藏“切换完整功能服务”按钮。"),
-        SettingItem.Toggle("禁用浏览器遥测与数据追踪", "browser_disable_telemetry", "拦截并彻底屏蔽 NuReport 埋点上报、热云统计、Umeng 广告追踪与南极星事件监控。")
-    ),
     SettingCategory.SYSTEM_UI to listOf(
         SettingItem.Action("锁屏时钟自定义字体", "lockscreen_custom_font_settings", "调整锁屏时间与日期大小、字体粗细和自定义字体。"),
         SettingItem.Toggle("息屏显示秒数", "systemui_screen_off_show_seconds", "在息屏 AOD 界面显示实时秒数。"),
         SettingItem.Toggle("息屏显示中文时段", "systemui_screen_off_period", "在息屏 AOD 时间前显示上午/下午/晚上。"),
         SettingItem.Toggle("下拉状态栏时钟显示中文时段", "statusbar_clock_pull_down_show_period", "下拉通知中心时钟附带中文时段。"),
         SettingItem.Toggle("状态栏时钟显示秒数", "statusbar_clock_show_seconds", "顶部状态栏时钟实时显示秒数。"),
+        SettingItem.Toggle("状态栏通知使用原生小图标", "systemui_native_notification_icon", "状态栏与息屏 AOD 显示通知自身提供的小图标，并自动适配浅色/深色状态栏着色，不替换为应用图标；修改后重启 SystemUI 生效。", defaultValue = true),
+        SettingItem.Toggle("通知栏卡片使用原生小图标", "systemui_shade_native_notification_icon", "下拉通知栏与横幅通知卡片保留应用原生小图标，不替换为红魔应用图标；修改后重启 SystemUI 生效。"),
+        SettingItem.Toggle("Android 原生 Material 媒体播放器", "systemui_material_media_player", "恢复 Android 原生 Material Design 媒体播放器样式（专辑动态取色、波浪进度条、形变播放按钮与动画），不影响灵动岛；修改后重启 SystemUI 生效。"),
         SettingItem.Toggle("状态栏通知图标数量限制", "statusbar_notif_max", "开启后自定义状态栏最多允许显示的通知图标数。"),
         SettingItem.Number("状态栏最大通知图标数", "statusbar_notif_max_value", 10, "默认 10 个，超出部分将自动隐藏。", "statusbar_notif_max"),
         SettingItem.Toggle("移除悬浮窗通知", "remove_alert_windows_notification", "隐藏“此应用正显示在其他应用上层”提示通知。"),
@@ -142,6 +126,7 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
         SettingItem.Toggle("允许第三方小窗挂起", "game_allow_third_party_freeform", "只解锁游戏空间的 Host Freeform 与聊天辅助小窗能力，不授予普通悬浮窗权限。"),
         SettingItem.Toggle("游戏变声器限制解除", "game_magic_voice_unfreeze", "解除游戏变声器机型限制，适配全机型魔音变声与悬浮窗。"),
         SettingItem.Toggle("游戏空间音效限制解除", "game_space_sound_effects_unfreeze", "解除游戏空间音效机型限制，支持DTS/杜比全景声音效配置。"),
+        SettingItem.Toggle("开启游戏内所有游戏音效均衡器", "game_audio_equalizer_all_games", "解除游戏助手音效均衡器的 DTS 与游戏限制，在所有游戏中显示并允许开启音效均衡器浮窗与调节。"),
         SettingItem.Toggle("准星助手全机型解锁", "game_sight_assist_unfreeze", "解锁准星辅助全机型支持，支持自定义十字准星悬浮窗。"),
         SettingItem.Toggle("游戏空间肩键解锁", "game_shoulder_key_enabled", "开启后放行游戏空间与游戏助手肩键/辅助线入口（含王者荣耀等内置黑名单绕过）。"),
         SettingItem.Slider(
@@ -155,7 +140,7 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             dependencyKey = "game_shoulder_key_enabled"
         ),
         SettingItem.Toggle("游戏空间主动模式解锁", "acive_mode_switch", "解除游戏空间主动模式限制。"),
-        SettingItem.Toggle("超境模式与插帧允许所有应用", "game_super_resolution_unlimited_apps", "解除超境画质（超分辨率）与补帧（GFRC/MEMC）内置应用白名单限制，强制对所有游戏生效。"),
+        SettingItem.Toggle("超境模式与插帧允许所有应用", "game_super_resolution_unlimited_apps", "解除超境画质（超分辨率）与补帧（GFRC/MEMC）内置白名单、刷新率与切换限制，强制稳定对所有游戏生效。"),
         SettingItem.Toggle("屏蔽超境画质提示 Toast", "game_super_resolution_suppress_toasts", "屏蔽开启、关闭超境画质以及过热自动关闭时弹出的 Toast 提示。"),
         SettingItem.Toggle("全局绕过游戏助手黑名单", "game_safe_feature_gate", "仅跳过游戏助手黑名单判断；不会自动启用肩键或连招，需分别开启对应功能。"),
         SettingItem.Toggle("4D震感解锁所有应用", "game_4d_vibration_unlimited_apps", "解除游戏助手 4D 震感的应用白名单限制，在所有应用中显示并使用 4D 震感入口。"),
@@ -183,7 +168,10 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
         SettingItem.Toggle("游戏中心跳过开屏广告", "neogamecenter_skip_splash", "仅作用于 cn.nubia.neogamecenter。"),
         SettingItem.Toggle("应用商店下载启用多线程", "neostore_download_enabled", "按设定线程数创建应用商店与游戏中心的下载队列。"),
         SettingItem.Number("下载线程数（1-32）", "neostore_download_count", 5, "同时使用的下载线程数，默认 5。", "neostore_download_enabled"),
-        SettingItem.Toggle("应用中心自动签到", "neostore_auto_sign", "进入应用中心后查询签到状态，未签到时调用应用中心自己的签到接口。"),
+        SettingItem.Toggle("应用中心自动签到", "neostore_auto_sign", "登录应用中心后自动查询并完成每日签到（每日一次并自动刷新状态与积分）。"),
+        SettingItem.Toggle("删除应用中心“我的”更多推荐", "neostore_hide_mine_recommend", "移除应用中心“我的”页面底部的“更多推荐”模块，并阻止相关推荐加载。"),
+        SettingItem.Toggle("删除应用中心顶部搜索框热词", "neostore_hide_search_hint", "去除应用中心首页及搜索页顶部搜索框内的轮播热词与默认推荐词。"),
+        SettingItem.Toggle("删除应用中心搜索页热门推荐与热词", "neostore_hide_search_discover", "移除顶部搜索框下方的“热门搜索”、“发现更多应用”和“搜索热词”模块，保留搜索历史。"),
         SettingItem.Toggle("游戏中心本地超级会员", "neogame_local_svip", "在游戏中心本地状态模型中保持超级会员有效状态。")
     ),
     SettingCategory.DESKTOP to listOf(
