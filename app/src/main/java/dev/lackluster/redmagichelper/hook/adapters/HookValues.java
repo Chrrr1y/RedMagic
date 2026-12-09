@@ -363,6 +363,21 @@ final class HookValues {
         }
     }
 
+    static Object invokeStatic(Class<?> type, String name, Object... args) {
+        if (type == null || name == null) {
+            return null;
+        }
+        Method method = findMethodForArguments(type, name, args);
+        if (method == null) {
+            return null;
+        }
+        try {
+            return method.invoke(null, args);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     static Long invokeLong(Object owner, String... names) {
         for (String name : names) {
             Object result = invokeNoArg(owner, name);

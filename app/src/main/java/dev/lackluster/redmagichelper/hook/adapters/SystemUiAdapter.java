@@ -2,8 +2,13 @@ package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Outline;
+import android.graphics.PorterDuff;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.graphics.Typeface;
 import android.media.session.MediaController;
@@ -13,8 +18,10 @@ import android.os.UserHandle;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
 import android.view.Window;
 import android.widget.FrameLayout;
@@ -165,8 +172,14 @@ public final class SystemUiAdapter implements HostAdapter {
             return;
         }
 
+        Class<?> notifUtilsClass = session.findOptionalClass(
+                "com.android.systemui.statusbar.notification.NotificationUtils");
+        Class<?> contrastUtilClass = session.findOptionalClass(
+                "com.android.internal.util.ContrastColorUtil");
+
         session.hook(wrapperModule, "processAppIcon", chain -> {
             Object moduleObj = chain.getThisObject();
+            Object rowObj = HookValues.arg(chain, 0);
             Object viewObj = HookValues.arg(chain, 1);
             boolean isHeaderView = Boolean.TRUE.equals(HookValues.arg(chain, 2));
             if (!(viewObj instanceof View)) {
@@ -182,6 +195,11 @@ public final class SystemUiAdapter implements HostAdapter {
                 iconView.setBackground(null);
             }
             iconView.setPadding(0, 0, 0, 0);
+
+            if (iconView instanceof ImageView) {
+                applyAdaptiveShadeIconTint(
+                        (ImageView) iconView, container, rowObj, notifUtilsClass, contrastUtilClass);
+            }
 
             int iconSize = HookValues.readIntField(moduleObj, 0, "mHeaderIconSize");
             int iconMargin = HookValues.readIntField(moduleObj, 0, "mHeaderIconMargin");
@@ -205,6 +223,155 @@ public final class SystemUiAdapter implements HostAdapter {
             return null;
         }, rowClass, View.class, boolean.class, boolean.class);
         session.log("SYSTEMUI_SHADE_NATIVE_NOTIFICATION_ICON_INSTALLED");
+    }
+
+    /**
+     * Invert/adapt monochrome notification smallIcons so light/white icons remain legible
+     * on light notification cards (and dark icons remain legible on dark cards), while
+     * preserving vivid high-contrast brand colors and multi-color icons.
+     */
+    private static void applyAdaptiveShadeIconTint(
+            ImageView iconView,
+            View container,
+            Object rowObj,
+            Class<?> notifUtilsClass,
+            Class<?> contrastUtilClass
+    ) {
+        Drawable drawable = iconView.getDrawable();
+        if (drawable == null) {
+            return;
+        }
+        // Clear any pre-applied template/ZTE white filter before checking grayscale so
+        // multi-color icons are not misclassified as monochrome.
+        Drawable mutable = drawable.mutate();
+        mutable.setColorFilter(null);
+        iconView.setImageTintList(null);
+
+        Context ctx = iconView.getContext();
+        boolean isGrayscale = isIconGrayscale(iconView, ctx, notifUtilsClass, contrastUtilClass);
+        if (!isGrayscale) {
+            HookValues.invoke(iconView, "setOriginalIconColor", 1);
+            return;
+        }
+
+        int cardBgColor = resolveNotificationCardBackground(container, ctx);
+        boolean darkCard = isDarkColor(cardBgColor);
+        int invertedFg = resolveNotificationTitleColor(ctx, darkCard);
+
+        int notifColor = extractNotificationAccentColor(rowObj);
+        int finalTint = invertedFg;
+        if (notifColor != 0 && notifColor != 1) {
+            int opaqueAccent = 0xFF000000 | (notifColor & 0x00FFFFFF);
+            float[] hsv = new float[3];
+            Color.colorToHSV(opaqueAccent, hsv);
+            // Keep vivid brand accent colors only when clearly saturated and readable against cardBg.
+            if (hsv[1] >= 0.25f && contrastRatio(opaqueAccent, cardBgColor) >= 3.0d) {
+                finalTint = opaqueAccent;
+            }
+        }
+
+        mutable.setColorFilter(finalTint, PorterDuff.Mode.SRC_IN);
+        iconView.setImageTintMode(PorterDuff.Mode.SRC_IN);
+        iconView.setImageTintList(ColorStateList.valueOf(finalTint));
+        HookValues.invoke(iconView, "setOriginalIconColor", finalTint);
+    }
+
+    private static boolean isIconGrayscale(
+            ImageView iconView,
+            Context ctx,
+            Class<?> notifUtilsClass,
+            Class<?> contrastUtilClass
+    ) {
+        if (notifUtilsClass != null && contrastUtilClass != null && ctx != null) {
+            try {
+                Object contrastUtil = HookValues.invokeStatic(
+                        contrastUtilClass, "getInstance", ctx.getApplicationContext());
+                if (contrastUtil != null) {
+                    Object result = HookValues.invokeStatic(
+                            notifUtilsClass, "isGrayscale", iconView, contrastUtil);
+                    if (result instanceof Boolean) {
+                        return ((Boolean) result).booleanValue();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return true;
+    }
+
+    private static int resolveNotificationCardBackground(View container, Context ctx) {
+        if (container != null && container.getBackground() instanceof ColorDrawable) {
+            int color = ((ColorDrawable) container.getBackground()).getColor();
+            if (Color.alpha(color) >= 128) {
+                return 0xFF000000 | (color & 0x00FFFFFF);
+            }
+        }
+        boolean nightMode = ctx != null
+                && (ctx.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        return nightMode ? 0xFF1F1F1F : 0xFFF5F7F7;
+    }
+
+    private static int resolveNotificationTitleColor(Context ctx, boolean darkCard) {
+        if (ctx != null) {
+            try {
+                int colorId = ctx.getResources().getIdentifier(
+                        "mifavor_notification_title_color", "color", ctx.getPackageName());
+                if (colorId == 0) {
+                    colorId = ctx.getResources().getIdentifier(
+                            "mifavor_notification_title_color", "color", "com.android.systemui");
+                }
+                if (colorId != 0) {
+                    int resolved = ctx.getColor(colorId);
+                    boolean resolvedDark = isDarkColor(resolved);
+                    // Only trust theme color if it actually contrasts with the detected card bg.
+                    if (resolvedDark != darkCard) {
+                        return 0xFF000000 | (resolved & 0x00FFFFFF);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return darkCard ? 0xFFF2F2F2 : 0xFF1F1F1F;
+    }
+
+    private static int extractNotificationAccentColor(Object rowObj) {
+        if (rowObj == null) {
+            return 0;
+        }
+        try {
+            Object entry = HookValues.invokeNoArg(rowObj, "getEntry");
+            Object sbn = entry != null ? HookValues.invokeNoArg(entry, "getSbn") : null;
+            Object notif = sbn != null ? HookValues.invokeNoArg(sbn, "getNotification") : null;
+            if (notif instanceof android.app.Notification) {
+                return ((android.app.Notification) notif).color;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static boolean isDarkColor(int color) {
+        return relativeLuminance(color) < 0.45d;
+    }
+
+    private static double contrastRatio(int colorA, int colorB) {
+        double l1 = relativeLuminance(colorA);
+        double l2 = relativeLuminance(colorB);
+        double lighter = Math.max(l1, l2);
+        double darker = Math.min(l1, l2);
+        return (lighter + 0.05d) / (darker + 0.05d);
+    }
+
+    private static double relativeLuminance(int color) {
+        double r = linearizeChannel(Color.red(color) / 255.0d);
+        double g = linearizeChannel(Color.green(color) / 255.0d);
+        double b = linearizeChannel(Color.blue(color) / 255.0d);
+        return 0.2126d * r + 0.7152d * g + 0.0722d * b;
+    }
+
+    private static double linearizeChannel(double c) {
+        return c <= 0.03928d ? c / 12.92d : Math.pow((c + 0.055d) / 1.055d, 2.4d);
     }
 
     /**
@@ -558,11 +725,115 @@ public final class SystemUiAdapter implements HostAdapter {
             hooked++;
         }
 
+        // 13. Eliminate black corner wedges on the AOSP media card caused by ZTE setting
+        // notification_corner_radius=12dp on TransitionLayout/MediaContainerView (with a dark
+        // theme backgroundTint from style/MediaPlayer) while qs_media_outline_album_bg hardcodes
+        // a 16dp clip radius on album_art. Align all layers cleanly to notification_corner_radius.
+        Class<?> viewHolderCompanion = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.view.MediaViewHolder$Companion");
+        if (viewHolderCompanion != null) {
+            session.hook(viewHolderCompanion, "create", chain -> {
+                Object holder = chain.proceed();
+                fixMediaCardCorners(holder);
+                return holder;
+            }, LayoutInflater.class, ViewGroup.class);
+            hooked++;
+        }
+        Class<?> mediaControlPanel = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.controller.MediaControlPanel");
+        if (mediaControlPanel != null && mediaViewHolder != null) {
+            session.hook(mediaControlPanel, "attachPlayer", chain -> {
+                Object res = chain.proceed();
+                fixMediaCardCorners(HookValues.arg(chain, 0));
+                return res;
+            }, mediaViewHolder);
+            hooked++;
+        }
+
         if (hooked == 0) {
             session.missing("SYSTEMUI_MATERIAL_MEDIA_PLAYER_UNAVAILABLE");
         } else {
             session.log("SYSTEMUI_MATERIAL_MEDIA_PLAYER_INSTALLED parts=" + hooked);
         }
+    }
+
+    private static void fixMediaCardCorners(Object mediaViewHolder) {
+        if (mediaViewHolder == null) {
+            return;
+        }
+        Object playerObj = HookValues.invokeNoArg(mediaViewHolder, "getPlayer");
+        Object albumObj = HookValues.invokeNoArg(mediaViewHolder, "getAlbumView");
+        if (!(playerObj instanceof View)) {
+            return;
+        }
+        View player = (View) playerObj;
+        Context ctx = player.getContext();
+        final float radius = resolveNotificationCornerRadius(ctx);
+        final ViewOutlineProvider roundOutline = new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                if (outline != null) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+                }
+            }
+        };
+
+        // Clear style/MediaPlayer's dark backgroundTint on TransitionLayout and use an exact
+        // notification_corner_radius outline clip with no dark backing rectangle.
+        player.setBackgroundTintList(null);
+        player.setBackground(null);
+        player.setOutlineProvider(roundOutline);
+        player.setClipToOutline(true);
+
+        // Replace album_art's 16dp qs_media_outline_album_bg with a matching corner radius
+        // background so album art fills the entire card cleanly without black corner wedges,
+        // while still letting ColorSchemeTransition tint the fallback background when no art exists.
+        if (albumObj instanceof ImageView) {
+            ImageView albumView = (ImageView) albumObj;
+            GradientDrawable albumBg = new GradientDrawable();
+            albumBg.setShape(GradientDrawable.RECTANGLE);
+            albumBg.setColor(Color.WHITE);
+            albumBg.setCornerRadius(radius);
+            albumView.setBackground(albumBg);
+            albumView.setOutlineProvider(roundOutline);
+            albumView.setClipToOutline(true);
+        }
+
+        String[] effectGetters = new String[]{
+                "getMultiRippleView", "getTurbulenceNoiseView", "getLoadingEffectView"
+        };
+        for (String getter : effectGetters) {
+            Object effectObj = HookValues.invokeNoArg(mediaViewHolder, getter);
+            if (effectObj instanceof View) {
+                View effectView = (View) effectObj;
+                effectView.setBackgroundTintList(null);
+                effectView.setBackground(null);
+                effectView.setOutlineProvider(roundOutline);
+                effectView.setClipToOutline(true);
+            }
+        }
+    }
+
+    private static float resolveNotificationCornerRadius(Context ctx) {
+        if (ctx != null) {
+            try {
+                int dimenId = ctx.getResources().getIdentifier(
+                        "notification_corner_radius", "dimen", ctx.getPackageName());
+                if (dimenId == 0) {
+                    dimenId = ctx.getResources().getIdentifier(
+                            "notification_corner_radius", "dimen", "com.android.systemui");
+                }
+                if (dimenId != 0) {
+                    int px = ctx.getResources().getDimensionPixelSize(dimenId);
+                    if (px > 0) {
+                        return px;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return 12.0f * ctx.getResources().getDisplayMetrics().density;
+        }
+        return 36.0f;
     }
 
     private static Drawable ensureSquigglyProgress(
