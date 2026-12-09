@@ -62,6 +62,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -143,6 +144,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.materialkolor.dynamiccolor.ColorSpec
@@ -307,6 +309,59 @@ val PurpleColorScheme = lightColorScheme(
     onErrorContainer = Color(0xFF410002)
 )
 
+private val RedMagicTypography: Typography = run {
+    val base = Typography()
+    base.copy(
+        titleLarge = base.titleLarge.copy(
+            fontSize = 21.sp,
+            lineHeight = 28.sp,
+            letterSpacing = 0.sp
+        ),
+        titleMedium = base.titleMedium.copy(
+            fontSize = 16.sp,
+            lineHeight = 23.sp,
+            letterSpacing = 0.sp,
+            fontWeight = FontWeight.Medium
+        ),
+        titleSmall = base.titleSmall.copy(
+            fontSize = 13.5.sp,
+            lineHeight = 20.sp,
+            letterSpacing = 0.05.sp,
+            fontWeight = FontWeight.Medium
+        ),
+        bodyLarge = base.bodyLarge.copy(
+            fontSize = 15.5.sp,
+            lineHeight = 22.sp,
+            letterSpacing = 0.sp
+        ),
+        bodyMedium = base.bodyMedium.copy(
+            fontSize = 13.5.sp,
+            lineHeight = 20.sp,
+            letterSpacing = 0.1.sp
+        ),
+        bodySmall = base.bodySmall.copy(
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            letterSpacing = 0.1.sp
+        ),
+        labelLarge = base.labelLarge.copy(
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            letterSpacing = 0.1.sp
+        ),
+        labelMedium = base.labelMedium.copy(
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            letterSpacing = 0.2.sp
+        ),
+        labelSmall = base.labelSmall.copy(
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            letterSpacing = 0.2.sp
+        )
+    )
+}
+
 @Composable
 private fun RedMagicTheme(
     appearance: AppearanceSettings,
@@ -336,7 +391,7 @@ private fun RedMagicTheme(
     MaterialExpressiveTheme(
         colorScheme = colorScheme,
         motionScheme = MotionScheme.expressive(),
-        typography = Typography(),
+        typography = RedMagicTypography,
         content = content
     )
 }
@@ -1239,9 +1294,72 @@ fun getExpressiveItemShape(index: Int, count: Int): RoundedCornerShape {
     }
 }
 
+@Composable
+private fun SettingTitleText(
+    text: String,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    fontWeight: FontWeight = FontWeight.Medium,
+    maxLines: Int = Int.MAX_VALUE
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyLarge.copy(
+            fontSize = 15.5.sp,
+            lineHeight = 22.sp,
+            fontWeight = fontWeight,
+            letterSpacing = 0.sp
+        ),
+        color = color,
+        maxLines = maxLines,
+        overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun SettingSummaryText(
+    summary: String,
+    topPadding: Dp = 4.dp,
+    startPadding: Dp = 0.dp,
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    noteColor: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.76f),
+    maxLines: Int = Int.MAX_VALUE
+) {
+    val lines = remember(summary) {
+        summary.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+    if (lines.isEmpty()) return
+    Column(
+        modifier = Modifier.padding(top = topPadding, start = startPadding),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        lines.forEachIndexed { index, line ->
+            val isNote = index > 0
+            Text(
+                text = line,
+                style = if (isNote) {
+                    MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        letterSpacing = 0.1.sp
+                    )
+                } else {
+                    MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        letterSpacing = 0.1.sp
+                    )
+                },
+                color = if (isNote) noteColor else color,
+                maxLines = maxLines,
+                overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 /**
- * 72dp List item with 40dp primaryContainer circular icon container, 24dp icon,
- * bodyLarge title, bodyMedium summary, surfaceContainerLow background, and ripple feedback.
+ * Grouped category item with 40dp primaryContainer circular icon container, 24dp icon,
+ * consistent CJK typography, surfaceContainerLow background, and ripple feedback.
  */
 @Composable
 private fun ExpressiveCategoryItem(
@@ -1256,7 +1374,7 @@ private fun ExpressiveCategoryItem(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .height(72.dp)
+            .heightIn(min = 76.dp)
             .clickable(
                 indication = ripple(color = colors.primary.copy(alpha = 0.12f)),
                 interactionSource = null,
@@ -1268,8 +1386,8 @@ private fun ExpressiveCategoryItem(
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // 40dp circle with primaryContainer background, 24dp icon inside
@@ -1284,16 +1402,12 @@ private fun ExpressiveCategoryItem(
 
             Spacer(Modifier.width(14.dp))
 
-            // Main text (bodyLarge) and supporting text (bodyMedium in onSurfaceVariant)
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
+                    SettingTitleText(
                         text = category.title,
-                        style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 1
                     )
                     Spacer(Modifier.width(8.dp))
                     Surface(
@@ -1303,20 +1417,20 @@ private fun ExpressiveCategoryItem(
                         Text(
                             text = "$count",
                             style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
                             color = colors.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
                 }
-                Text(
-                    text = category.summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp)
+                SettingSummaryText(
+                    summary = category.summary,
+                    topPadding = 4.dp,
+                    maxLines = 2
                 )
             }
+
+            Spacer(Modifier.width(12.dp))
 
             Icon(
                 painter = painterResource(R.drawable.ic_chevron_right),
@@ -1364,18 +1478,18 @@ private fun CategoryDetailView(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            shape = RoundedCornerShape(20.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(22.dp),
             color = colors.surfaceContainer
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(42.dp),
                     shape = CircleShape,
                     color = colors.primaryContainer
                 ) {
@@ -1391,10 +1505,9 @@ private fun CategoryDetailView(
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface
                     )
-                    Text(
-                        text = category.summary,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant
+                    SettingSummaryText(
+                        summary = category.summary,
+                        topPadding = 3.dp
                     )
                 }
             }
@@ -1467,26 +1580,16 @@ private fun ExpressiveActionItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 18.dp, vertical = 15.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = setting.title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onSurface
-                )
+                SettingTitleText(text = setting.title)
                 setting.summary?.takeIf { it.isNotBlank() }?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
+                    SettingSummaryText(summary = it, topPadding = 4.dp)
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(14.dp))
             Icon(
                 painter = painterResource(R.drawable.ic_chevron_right),
                 contentDescription = null,
@@ -1527,26 +1630,16 @@ private fun ExpressiveToggleItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 18.dp, vertical = 15.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = setting.title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onSurface
-                )
+                SettingTitleText(text = setting.title)
                 setting.summary?.takeIf { it.isNotBlank() }?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
+                    SettingSummaryText(summary = it, topPadding = 4.dp)
                 }
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(16.dp))
             Switch(
                 checked = checked,
                 onCheckedChange = update,
@@ -1593,7 +1686,7 @@ private fun ExpressiveNumberItem(
         shape = shape,
         color = colors.surfaceContainerLow
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
             OutlinedTextField(
                 value = textValue,
                 onValueChange = {
@@ -1609,8 +1702,9 @@ private fun ExpressiveNumberItem(
                             save()
                         }
                     },
-                label = { Text(setting.title) },
+                label = { Text(setting.title, style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Number,
                     imeAction = ImeAction.Done
@@ -1624,12 +1718,7 @@ private fun ExpressiveNumberItem(
                 )
             )
             setting.summary?.takeIf { it.isNotBlank() }?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
+                SettingSummaryText(summary = it, topPadding = 6.dp, startPadding = 4.dp)
             }
         }
     }
@@ -1669,7 +1758,7 @@ private fun ExpressiveTextItem(
         shape = shape,
         color = colors.surfaceContainerLow
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
             OutlinedTextField(
                 value = textValue,
                 onValueChange = {
@@ -1685,8 +1774,9 @@ private fun ExpressiveTextItem(
                             save()
                         }
                     },
-                label = { Text(setting.title) },
+                label = { Text(setting.title, style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Text,
                     imeAction = ImeAction.Done
@@ -1700,12 +1790,7 @@ private fun ExpressiveTextItem(
                 )
             )
             setting.summary?.takeIf { it.isNotBlank() }?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
+                SettingSummaryText(summary = it, topPadding = 6.dp, startPadding = 4.dp)
             }
         }
     }
@@ -1735,43 +1820,33 @@ private fun ExpressiveSliderItem(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(horizontal = 18.dp, vertical = 15.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = setting.title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.onSurface
-                )
+                SettingTitleText(text = setting.title)
                 Surface(
                     color = colors.primaryContainer,
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
                         text = "${sliderPosition.toInt()} ${setting.unit}",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                     )
                 }
             }
 
             setting.summary?.takeIf { it.isNotBlank() }?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
+                SettingSummaryText(summary = it, topPadding = 5.dp)
             }
 
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
 
             val steps = if (setting.step > 0) {
                 ((setting.maxValue - setting.minValue) / setting.step) - 1
@@ -2028,17 +2103,16 @@ private fun LockScreenFontSettingsScreen(
                         Text(
                             text = "开启锁屏时钟自定义字体",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = if (masterEnabled) colors.onPrimaryContainer else colors.onSurface
                         )
-                        Text(
-                            text = "开启后支持选择系统内置字体、导入外部字体，并调节粗细与显示大小",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (masterEnabled) colors.onPrimaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 2.dp)
+                        SettingSummaryText(
+                            summary = "支持选用系统内置字体、导入外部字体，并调节字重与字号",
+                            topPadding = 4.dp,
+                            color = if (masterEnabled) colors.onPrimaryContainer.copy(alpha = 0.82f) else colors.onSurfaceVariant
                         )
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(16.dp))
                     Switch(
                         checked = masterEnabled,
                         onCheckedChange = { newVal ->
@@ -2116,13 +2190,13 @@ private fun LockScreenFontSettingsScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "10月1日 星期四 · 88%",
+                            text = "10 月 1 日 星期四 · 88%",
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = dateSize.sp),
                             color = Color(0xFFE6E0E9)
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "时间: ${fontSize}sp | 日期: ${dateSize}sp | 粗细: $fontWeight (${getFontWeightName(fontWeight)})",
+                            text = "时间 ${fontSize}sp · 日期 ${dateSize}sp · 字重 $fontWeight（${getFontWeightName(fontWeight)}）",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF938F99)
                         )
@@ -2159,12 +2233,11 @@ private fun LockScreenFontSettingsScreen(
                             }
                         }
 
-                        Text(
-                            text = "已扫描系统目录 (/system/fonts, /product/fonts)，列表形式展现，点击即可选用：",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+                        SettingSummaryText(
+                            summary = "已扫描系统目录（/system/fonts、/product/fonts），点击列表项即可选用",
+                            topPadding = 4.dp
                         )
+                        Spacer(Modifier.height(10.dp))
 
                         OutlinedTextField(
                             value = fontSearchQuery,
@@ -2296,12 +2369,11 @@ private fun LockScreenFontSettingsScreen(
                             fontWeight = FontWeight.Bold,
                             color = colors.onSurface
                         )
-                        Text(
-                            text = "从手机存储导入 .ttf 或 .otf 格式字体文件。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
+                        SettingSummaryText(
+                            summary = "从手机存储导入 .ttf 或 .otf 字体文件",
+                            topPadding = 4.dp
                         )
+                        Spacer(Modifier.height(12.dp))
 
                         if (importedFontName.isNotBlank()) {
                             Surface(
@@ -2662,7 +2734,7 @@ private fun SoftwareVersionRow(
     }
 
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
@@ -2675,19 +2747,19 @@ private fun SoftwareVersionRow(
             Spacer(Modifier.width(16.dp))
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Text("软件版本", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                SettingTitleText(text = "软件版本")
                 Text(
                     "当前版本：${versionName.withVersionPrefix()}",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     "最新版本：$latestVersion",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -2733,29 +2805,14 @@ private fun SettingsDropdownRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { expanded = true }
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         SettingsLeadingIcon(iconRes)
         Spacer(Modifier.width(16.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+        Column(modifier = Modifier.weight(1f)) {
+            SettingTitleText(text = title, maxLines = 1)
+            SettingSummaryText(summary = summary, topPadding = 3.dp, maxLines = 2)
         }
         Spacer(Modifier.width(12.dp))
         Box(modifier = Modifier.align(Alignment.CenterVertically)) {
@@ -2816,20 +2873,20 @@ private fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         SettingsLeadingIcon(iconRes)
         Spacer(Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
-            Text(summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            SettingTitleText(text = title)
+            SettingSummaryText(summary = summary, topPadding = 3.dp)
         }
+        Spacer(Modifier.width(16.dp))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
@@ -2841,7 +2898,7 @@ private fun PageScaleRow(iconRes: Int, scale: Float, onScaleChanged: (Float) -> 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         SettingsLeadingIcon(iconRes)
@@ -2851,23 +2908,17 @@ private fun PageScaleRow(iconRes: Int, scale: Float, onScaleChanged: (Float) -> 
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "页面缩放",
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.onSurface
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    SettingTitleText(text = "页面缩放")
+                }
                 Text(
                     "${(sliderValue * 100).roundToInt()}%",
                     style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
                     color = colors.primary
                 )
             }
-            Text(
-                "调整应用界面和文字的整体尺寸",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant
-            )
+            SettingSummaryText(summary = "调整应用界面与文字的整体缩放比例", topPadding = 0.dp)
             Slider(
                 value = sliderValue,
                 onValueChange = { sliderValue = it },
@@ -2895,15 +2946,16 @@ private fun SettingsActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         SettingsLeadingIcon(iconRes)
         Spacer(Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
-            Text(summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            SettingTitleText(text = title)
+            SettingSummaryText(summary = summary, topPadding = 3.dp)
         }
+        Spacer(Modifier.width(12.dp))
         Icon(
             painter = painterResource(R.drawable.ic_chevron_right),
             contentDescription = null,
@@ -2959,7 +3011,7 @@ private fun AboutDeviceScreen() {
                 tonalElevation = 1.dp
             ) {
                 Column {
-                    DeviceInfoRow(R.drawable.ic_security, "SELinux状态", selinuxStatus, isLoading = selinuxStatus == null)
+                    DeviceInfoRow(R.drawable.ic_security, "SELinux 状态", selinuxStatus, isLoading = selinuxStatus == null)
                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f), modifier = Modifier.padding(start = 74.dp, end = 18.dp))
                     DeviceInfoRow(R.drawable.ic_device, "设备型号", "${Build.MANUFACTURER} ${Build.MODEL}")
                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f), modifier = Modifier.padding(start = 74.dp, end = 18.dp))
