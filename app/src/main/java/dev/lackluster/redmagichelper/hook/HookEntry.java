@@ -262,7 +262,6 @@ public final class HookEntry extends XposedModule {
         Class<?> appClass = providerSyncSession.findOptionalClass("android.app.Application");
         if (appClass != null) {
             providerSyncSession.hook(appClass, "onCreate", chain -> {
-                Object res = chain.proceed();
                 try {
                     Object thiz = chain.getThisObject();
                     if (thiz instanceof android.content.Context) {
@@ -274,7 +273,7 @@ public final class HookEntry extends XposedModule {
                     }
                 } catch (Throwable ignored) {
                 }
-                return res;
+                return chain.proceed();
             });
             syncSession = providerSyncSession;
         }

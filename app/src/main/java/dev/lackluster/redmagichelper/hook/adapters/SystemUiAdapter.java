@@ -2,11 +2,14 @@ package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.graphics.Typeface;
 import android.media.session.MediaController;
+import android.media.session.PlaybackState;
 import android.os.Bundle;
+import android.os.UserHandle;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -17,6 +20,7 @@ import android.view.Window;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.RelativeLayout;
+import android.widget.SeekBar;
 import android.widget.TextClock;
 import android.widget.TextView;
 
@@ -389,10 +393,264 @@ public final class SystemUiAdapter implements HostAdapter {
             hooked++;
         }
 
+        // 9. Enable Android 13+ MediaSession semantic actions for legacy music apps
+        // (e.g. QQ Music / NetEase Cloud Music targeting API < 33) whenever their
+        // PlaybackState publishes standard play/pause/prev/next actions. Without this,
+        // AOSP hides the Material You Play/Pause button and squishes the squiggly SeekBar
+        // into a tiny stub next to 5 legacy notification buttons.
+        Class<?> mediaFlags = session.findOptionalClass(
+                "com.android.systemui.media.controls.util.MediaFlags");
+        if (mediaFlags != null) {
+            session.hook(mediaFlags, "areMediaSessionActionsEnabled",
+                    chain -> Boolean.TRUE, String.class, UserHandle.class);
+            hooked++;
+        }
+        if (mediaActionsKt != null) {
+            final long standardMask = PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                    | PlaybackState.ACTION_SKIP_TO_NEXT;
+            session.hook(mediaActionsKt, "createActionsFromState", chain -> {
+                Object ctrlObj = HookValues.arg(chain, 2);
+                if (ctrlObj instanceof MediaController) {
+                    PlaybackState state = ((MediaController) ctrlObj).getPlaybackState();
+                    if (state == null || (state.getActions() & standardMask) == 0L) {
+                        return null;
+                    }
+                }
+                return chain.proceed();
+            }, Context.class, String.class, MediaController.class);
+            hooked++;
+        }
+
+        // 10. Guarantee SquigglyProgress is active and animating on the AOSP card SeekBar
+        // even if Live Island detaches and flips SeekBarViewModel.listening to false.
+        Class<?> squigglyClass = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.drawable.SquigglyProgress");
+        Class<?> seekBarObserver = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.binder.SeekBarObserver");
+        Class<?> progressClass = session.findOptionalClass(
+                "com.android.systemui.media.controls.ui.viewmodel.SeekBarViewModel$Progress");
+        if (squigglyClass != null && seekBarObserver != null && progressClass != null) {
+            session.hook(seekBarObserver, "onChanged", chain -> {
+                Object res = chain.proceed();
+                Object observerObj = chain.getThisObject();
+                Object progressObj = HookValues.arg(chain, 0);
+                if (observerObj == null || progressObj == null) {
+                    return res;
+                }
+                Object holderObj = HookValues.readField(observerObj, "holder");
+                Object seekBarObj = holderObj != null ? HookValues.invokeNoArg(holderObj, "getSeekBar") : null;
+                if (seekBarObj instanceof SeekBar) {
+                    SeekBar seekBar = (SeekBar) seekBarObj;
+                    Drawable squiggly = ensureSquigglyProgress(seekBar, squigglyClass, null, true);
+                    if (squiggly != null) {
+                        boolean enabled = HookValues.invokeBoolean(progressObj, "getEnabled");
+                        boolean playing = HookValues.invokeBoolean(progressObj, "getPlaying");
+                        boolean scrubbing = HookValues.invokeBoolean(progressObj, "getScrubbing");
+                        boolean seekAvailable = HookValues.invokeBoolean(progressObj, "getSeekAvailable");
+                        boolean listening = HookValues.invokeBoolean(progressObj, "getListening");
+                        boolean animEnabled = HookValues.readBooleanField(observerObj, true, "animationEnabled");
+                        boolean visible = seekBar.isAttachedToWindow()
+                                && seekBar.getWindowVisibility() == View.VISIBLE;
+                        boolean animate = enabled && playing && !scrubbing && animEnabled
+                                && (listening || visible);
+                        HookValues.invoke(squiggly, "setAnimate", animate);
+                        HookValues.invoke(squiggly, "setTransitionEnabled", !seekAvailable);
+                    }
+                }
+                return res;
+            }, progressClass);
+            hooked++;
+        }
+
+        // 11. Apply SquigglyProgress to ZTE's Live Island expanded media panels as well.
+        if (squigglyClass != null && progressClass != null) {
+            String[] islandObservers = new String[]{
+                    "com.zte.feature.dynamicisland.MediaPanelIslandFullScreen$SeekBarObserver",
+                    "com.zte.feature.dynamicisland.islands.MediaPanelIsland$SeekBarObserver",
+            };
+            for (String observerName : islandObservers) {
+                Class<?> islandObs = session.findOptionalClass(observerName);
+                if (islandObs != null) {
+                    session.hook(islandObs, "onChanged", chain -> {
+                        Object res = chain.proceed();
+                        Object obsObj = chain.getThisObject();
+                        Object progressObj = HookValues.arg(chain, 0);
+                        if (obsObj == null || progressObj == null) {
+                            return res;
+                        }
+                        Object panelObj = HookValues.readField(obsObj, "mediaPanelIsland", "mMediaPanelIsland");
+                        if (panelObj instanceof View) {
+                            View panelView = (View) panelObj;
+                            int id = resolveViewId(panelView.getContext(), "media_seek_bar");
+                            View sbView = id != 0 ? panelView.findViewById(id) : null;
+                            if (sbView instanceof SeekBar) {
+                                SeekBar seekBar = (SeekBar) sbView;
+                                Drawable squiggly = ensureSquigglyProgress(
+                                        seekBar, squigglyClass, Integer.valueOf(Color.WHITE), false);
+                                if (squiggly != null) {
+                                    boolean enabled = HookValues.invokeBoolean(progressObj, "getEnabled");
+                                    boolean playing = HookValues.invokeBoolean(progressObj, "getPlaying");
+                                    boolean scrubbing = HookValues.invokeBoolean(progressObj, "getScrubbing");
+                                    boolean seekAvailable = HookValues.invokeBoolean(progressObj, "getSeekAvailable");
+                                    boolean visible = seekBar.isAttachedToWindow()
+                                            && seekBar.getWindowVisibility() == View.VISIBLE;
+                                    HookValues.invoke(squiggly, "setAnimate",
+                                            enabled && playing && !scrubbing && visible);
+                                    HookValues.invoke(squiggly, "setTransitionEnabled", !seekAvailable);
+                                }
+                            }
+                        }
+                        return res;
+                    }, progressClass);
+                    hooked++;
+                }
+            }
+        }
+
+        // 12. Apply SquigglyProgress to Control Center's expanded MediaDevicePanel SeekBar.
+        Class<?> mediaDevicePanel = session.findOptionalClass(
+                "com.zte.controlcenter.view.MediaDevicePanel");
+        if (squigglyClass != null && mediaDevicePanel != null) {
+            session.hookAny(mediaDevicePanel, new String[]{
+                    "onFinishInflate", "updatePlayPauseState", "updateProgressTime",
+                    "setColors", "onDetachedFromWindow"
+            }, chain -> {
+                Object res = chain.proceed();
+                Object panelObj = chain.getThisObject();
+                if (!(panelObj instanceof View)) {
+                    return res;
+                }
+                Object sbObj = HookValues.readField(panelObj, "mProgressSeekBar");
+                if (!(sbObj instanceof SeekBar)) {
+                    return res;
+                }
+                SeekBar seekBar = (SeekBar) sbObj;
+                String methodName = chain.getExecutable().getName();
+                HookValues.runOnMain(seekBar, () -> {
+                    if ("onDetachedFromWindow".equals(methodName)) {
+                        Drawable cur = seekBar.getProgressDrawable();
+                        if (squigglyClass.isInstance(cur)) {
+                            HookValues.invoke(cur, "setAnimate", false);
+                        }
+                        return;
+                    }
+                    int tintColor = Color.WHITE;
+                    Object titleObj = HookValues.readField(panelObj, "mTitle");
+                    if (titleObj instanceof TextView) {
+                        tintColor = ((TextView) titleObj).getCurrentTextColor();
+                    }
+                    Drawable squiggly = ensureSquigglyProgress(
+                            seekBar, squigglyClass, Integer.valueOf(tintColor), false);
+                    if (squiggly != null) {
+                        boolean playing = HookValues.readBooleanField(panelObj, false, "mIsPlaying");
+                        boolean isDefault = HookValues.readBooleanField(panelObj, false, "mIsCurrentShowDefault");
+                        boolean visible = seekBar.isAttachedToWindow()
+                                && seekBar.getWindowVisibility() == View.VISIBLE;
+                        HookValues.invoke(squiggly, "setAnimate", playing && !isDefault && visible);
+                        HookValues.invoke(squiggly, "setTransitionEnabled", false);
+                    }
+                });
+                return res;
+            });
+            hooked++;
+        }
+
         if (hooked == 0) {
             session.missing("SYSTEMUI_MATERIAL_MEDIA_PLAYER_UNAVAILABLE");
         } else {
             session.log("SYSTEMUI_MATERIAL_MEDIA_PLAYER_INSTALLED parts=" + hooked);
+        }
+    }
+
+    private static Drawable ensureSquigglyProgress(
+            SeekBar seekBar,
+            Class<?> squigglyClass,
+            Integer explicitTint,
+            boolean restoreAospThumb
+    ) {
+        if (seekBar == null || squigglyClass == null) {
+            return null;
+        }
+        Context ctx = seekBar.getContext();
+        float density = ctx != null ? ctx.getResources().getDisplayMetrics().density : 3.0f;
+        Drawable current = seekBar.getProgressDrawable();
+        Drawable squiggly = squigglyClass.isInstance(current) ? current : null;
+        boolean newlyApplied = false;
+        if (squiggly == null) {
+            try {
+                Constructor<?> ctor = squigglyClass.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                Object instance = ctor.newInstance();
+                if (instance instanceof Drawable) {
+                    squiggly = (Drawable) instance;
+                    seekBar.setProgressDrawable(squiggly);
+                    newlyApplied = true;
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        if (squiggly == null) {
+            return null;
+        }
+
+        seekBar.setSplitTrack(false);
+        if (restoreAospThumb && newlyApplied && ctx != null) {
+            int thumbId = resolveDrawableId(ctx, "media_seekbar_thumb");
+            if (thumbId != 0) {
+                try {
+                    seekBar.setThumb(ctx.getDrawable(thumbId));
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Clear, unmistakable Material Design squiggly wave proportions.
+        float waveLength = 20.0f * density;
+        float amplitude = 2.2f * density;
+        float phaseSpeed = 8.0f * density;
+        float strokeWidth = 2.2f * density;
+        HookValues.invoke(squiggly, "setWaveLength", waveLength);
+        HookValues.invoke(squiggly, "setLineAmplitude", amplitude);
+        HookValues.invoke(squiggly, "setPhaseSpeed", phaseSpeed);
+        HookValues.invoke(squiggly, "setStrokeWidth", strokeWidth);
+
+        if (explicitTint != null) {
+            squiggly.setTint(explicitTint.intValue());
+        } else if (newlyApplied) {
+            ColorStateList tint = seekBar.getProgressTintList();
+            if (tint != null) {
+                squiggly.setTintList(tint);
+            } else {
+                squiggly.setTint(Color.WHITE);
+            }
+        }
+        if (newlyApplied) {
+            int max = seekBar.getMax();
+            if (max > 0) {
+                int level = (int) Math.round((seekBar.getProgress() * 10000.0) / max);
+                squiggly.setLevel(Math.max(0, Math.min(10000, level)));
+            }
+            seekBar.invalidate();
+        }
+        return squiggly;
+    }
+
+    private static int resolveViewId(Context ctx, String name) {
+        if (ctx == null || name == null) {
+            return 0;
+        }
+        try {
+            int id = ctx.getResources().getIdentifier(name, "id", ctx.getPackageName());
+            if (id != 0) {
+                return id;
+            }
+            return ctx.getResources().getIdentifier(name, "id", "com.android.systemui");
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 
