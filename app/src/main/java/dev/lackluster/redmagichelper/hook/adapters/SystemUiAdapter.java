@@ -3,18 +3,25 @@ package dev.lackluster.redmagichelper.hook.adapters;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.PorterDuff;
+import android.graphics.Rect;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.graphics.drawable.VectorDrawable;
 import android.graphics.Typeface;
 import android.media.session.MediaController;
 import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.UserHandle;
+import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -110,15 +117,17 @@ public final class SystemUiAdapter implements HostAdapter {
         }
 
         // 1. Keep incoming Notification.getSmallIcon() instead of NotificationUtil.getAppIcon().
-        session.hook(extension, "mfvDecideSmallIcon",
-                chain -> chain.getArgs().isEmpty() ? chain.proceed() : chain.getArgs().get(0),
-                Icon.class, notificationEntry);
+        session.hook(extension, "mfvDecideSmallIcon", chain -> {
+            Object incoming = HookValues.arg(chain, 0);
+            return incoming instanceof Icon ? incoming : chain.proceed();
+        }, Icon.class, notificationEntry);
 
         // 2. Disable ZTE's colored rounded-square badge & 0.875x downscaling.
         session.hook(extension, "mfvShouldHaveBackground", chain -> Boolean.FALSE, statusBarIconView);
 
         // 3. Replicate ZTE's CTS branch directly without calling proceed() so ZTE does not
-        // decode launcher icons on the UI thread before we clear them.
+        // decode launcher icons on the UI thread before we clear them. Also enforce FIT_CENTER
+        // so oversized native smallIcons are not cropped to transparent center pixels.
         session.hook(extension, "mfvUpdateBackground", chain -> {
             Object iconView = HookValues.arg(chain, 0);
             if (iconView instanceof View) {
@@ -127,22 +136,37 @@ public final class SystemUiAdapter implements HostAdapter {
                     view.setBackground(null);
                 }
             }
+            if (iconView instanceof ImageView) {
+                ImageView iv = (ImageView) iconView;
+                if (iv.getScaleType() == ImageView.ScaleType.CENTER) {
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                }
+            }
             if (iconView != null) {
                 boolean wasAppIcon = HookValues.invokeBoolean(iconView, "getUseAppIcon");
-                if (wasAppIcon) {
-                    HookValues.invoke(iconView, "setUseAppIcon", false);
+                boolean missingDrawable = (iconView instanceof ImageView)
+                        && ((ImageView) iconView).getDrawable() == null;
+                if (wasAppIcon || missingDrawable) {
+                    if (wasAppIcon) {
+                        HookValues.invoke(iconView, "setUseAppIcon", false);
+                        clearGrayscaleTag(iconView);
+                    }
                     HookValues.invokeNoArg(iconView, "updateDrawable");
                 }
             }
             return iconView;
         }, statusBarIconView);
 
-        // 4. Restore AOSP DarkIconDispatcher tinting for monochrome icons on light status bars.
-        // Without these two hooks, 3rd-party monochrome smallIcons skip tinting (invisible on white
-        // bars) and all colorized icons stay hardcoded to Color.WHITE (-1).
-        session.hook(extension, "mfvDecideStatusBarNotifIconBeColorized",
-                chain -> HookValues.arg(chain, 0),
-                boolean.class, statusBarIconView);
+        // 4. Restore AOSP DarkIconDispatcher tinting for monochrome & near-white/near-black
+        // smallIcons on light/dark status bars. ZTE stripped AOSP's `!isPreL ||` check from
+        // StatusBarIconViewBinder, and ContrastColorUtil.isGrayscaleIcon returns false for
+        // ScalingDrawableWrapper / InsetDrawable / LayerDrawable / oversized bitmaps / faintly
+        // anti-aliased white icons, causing those native icons to disappear on light bars.
+        session.hook(extension, "mfvDecideStatusBarNotifIconBeColorized", chain -> {
+            boolean reportedGrayscale = Boolean.TRUE.equals(HookValues.arg(chain, 0));
+            Object iconView = HookValues.arg(chain, 1);
+            return shouldColorizeStatusBarIcon(iconView, reportedGrayscale);
+        }, boolean.class, statusBarIconView);
 
         session.hook(extension, "mfvDecideStatusBarNotifIconColor",
                 chain -> HookValues.arg(chain, 0),
@@ -171,8 +195,14 @@ public final class SystemUiAdapter implements HostAdapter {
             return;
         }
 
-        Class<?> notifUtilsClass = session.findOptionalClass(
-                "com.android.systemui.statusbar.notification.NotificationUtils");
+        // Prevent Android 16's NotificationRowIconView from swapping smallIcon to launcher icon.
+        Class<?> iconStyleProvider = session.findOptionalClass(
+                "com.android.systemui.statusbar.notification.row.icon.NotificationIconStyleProviderImpl");
+        if (iconStyleProvider != null) {
+            session.hook(iconStyleProvider, "shouldShowAppIcon",
+                    chain -> Boolean.FALSE, StatusBarNotification.class, Context.class);
+        }
+
         Class<?> contrastUtilClass = session.findOptionalClass(
                 "com.android.internal.util.ContrastColorUtil");
 
@@ -196,8 +226,12 @@ public final class SystemUiAdapter implements HostAdapter {
             iconView.setPadding(0, 0, 0, 0);
 
             if (iconView instanceof ImageView) {
-                applyAdaptiveShadeIconTint(
-                        (ImageView) iconView, container, rowObj, notifUtilsClass, contrastUtilClass);
+                ImageView iv = (ImageView) iconView;
+                if (iv.getScaleType() == ImageView.ScaleType.CENTER) {
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                }
+                ensureShadeSmallIconLoaded(iv, rowObj);
+                applyAdaptiveShadeIconTint(iv, container, rowObj, contrastUtilClass);
             }
 
             int iconSize = HookValues.readIntField(moduleObj, 0, "mHeaderIconSize");
@@ -225,38 +259,102 @@ public final class SystemUiAdapter implements HostAdapter {
     }
 
     /**
-     * Invert/adapt monochrome notification smallIcons so light/white icons remain legible
-     * on light notification cards (and dark icons remain legible on dark cards), while
-     * preserving vivid high-contrast brand colors and multi-color icons.
+     * Ensure shade ImageView actually has a visible native smallIcon drawable loaded.
+     * Recovers cases where NotificationRowIconView substituted mAppIcon, async icon loading
+     * had not populated getDrawable() yet, or the bound drawable rendered zero visible pixels.
+     */
+    private static void ensureShadeSmallIconLoaded(ImageView iconView, Object rowObj) {
+        Drawable current = iconView.getDrawable();
+        boolean hadAppIcon = HookValues.readField(iconView, "mAppIcon") != null;
+        if (hadAppIcon) {
+            HookValues.writeField(iconView, null, "mAppIcon");
+            current = null;
+        }
+        if (current != null && hasVisiblePixels(current)) {
+            return;
+        }
+        StatusBarNotification sbn = extractStatusBarNotification(rowObj);
+        if (sbn == null) {
+            return;
+        }
+        Context ctx = iconView.getContext();
+        if (ctx == null) {
+            return;
+        }
+        Drawable loaded = null;
+        try {
+            Icon smallIcon = sbn.getNotification().getSmallIcon();
+            if (smallIcon != null) {
+                Object pkgCtxObj = HookValues.invoke(sbn, "getPackageContext", ctx);
+                Context pkgCtx = pkgCtxObj instanceof Context ? (Context) pkgCtxObj : null;
+                if (pkgCtx == null) {
+                    try {
+                        pkgCtx = ctx.createPackageContext(sbn.getPackageName(), 0);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                loaded = smallIcon.loadDrawable(pkgCtx != null ? pkgCtx : ctx);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (loaded == null || !hasVisiblePixels(loaded)) {
+            try {
+                loaded = ctx.getPackageManager().getApplicationIcon(sbn.getPackageName());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (loaded != null) {
+            clearGrayscaleTag(iconView);
+            iconView.setImageDrawable(loaded);
+        }
+    }
+
+    /**
+     * Invert/adapt monochrome or low-contrast notification smallIcons so light/white icons
+     * remain legible on light notification cards (and dark icons remain legible on dark cards),
+     * while preserving vivid high-contrast brand colors, multi-color icons, and opaque graphics.
      */
     private static void applyAdaptiveShadeIconTint(
             ImageView iconView,
             View container,
             Object rowObj,
-            Class<?> notifUtilsClass,
             Class<?> contrastUtilClass
     ) {
         Drawable drawable = iconView.getDrawable();
         if (drawable == null) {
             return;
         }
-        // Clear any pre-applied template/ZTE white filter before checking grayscale so
-        // multi-color icons are not misclassified as monochrome.
+        // Clear any pre-applied template/ZTE color filter & stale grayscale tag before inspecting.
+        clearGrayscaleTag(iconView);
         Drawable mutable = drawable.mutate();
         mutable.setColorFilter(null);
         iconView.setImageTintList(null);
 
         Context ctx = iconView.getContext();
-        boolean isGrayscale = isIconGrayscale(iconView, ctx, notifUtilsClass, contrastUtilClass);
-        if (!isGrayscale) {
+        int cardBgColor = resolveNotificationCardBackground(container, ctx);
+        boolean darkCard = isDarkColor(cardBgColor);
+
+        IconVisualStats stats = analyzeDrawable(mutable, cardBgColor);
+        if (stats.visibleCount == 0) {
+            return;
+        }
+        // Never flatten an opaque square graphic that has internal detail into a solid color block.
+        if (stats.isOpaquePicture()) {
             HookValues.invoke(iconView, "setOriginalIconColor", 1);
             return;
         }
 
-        int cardBgColor = resolveNotificationCardBackground(container, ctx);
-        boolean darkCard = isDarkColor(cardBgColor);
-        int invertedFg = resolveNotificationTitleColor(ctx, darkCard);
+        boolean isVector = unwrapDrawable(mutable) instanceof VectorDrawable;
+        boolean contrastSaysGray = !isVector
+                && isDrawableGrayscaleDirect(mutable, ctx, contrastUtilClass);
+        boolean visuallyMonochrome = contrastSaysGray || stats.grayFraction >= 0.82f;
+        boolean invisibleOnCard = stats.readableFraction < 0.25f;
+        if (!visuallyMonochrome && !invisibleOnCard) {
+            HookValues.invoke(iconView, "setOriginalIconColor", 1);
+            return;
+        }
 
+        int invertedFg = resolveNotificationTitleColor(ctx, darkCard);
         int notifColor = extractNotificationAccentColor(rowObj);
         int finalTint = invertedFg;
         if (notifColor != 0 && notifColor != 1) {
@@ -269,25 +367,50 @@ public final class SystemUiAdapter implements HostAdapter {
             }
         }
 
+        HookValues.invoke(iconView, "setOriginalIconColor", finalTint);
         mutable.setColorFilter(finalTint, PorterDuff.Mode.SRC_IN);
         iconView.setImageTintMode(PorterDuff.Mode.SRC_IN);
         iconView.setImageTintList(ColorStateList.valueOf(finalTint));
-        HookValues.invoke(iconView, "setOriginalIconColor", finalTint);
     }
 
-    private static boolean isIconGrayscale(
-            ImageView iconView,
+    private static boolean shouldColorizeStatusBarIcon(Object iconView, boolean reportedGrayscale) {
+        if (!(iconView instanceof ImageView)) {
+            return reportedGrayscale;
+        }
+        Drawable drawable = ((ImageView) iconView).getDrawable();
+        if (drawable == null) {
+            return true;
+        }
+        IconVisualStats stats = analyzeDrawable(drawable, 0xFFFFFFFF);
+        if (stats.visibleCount == 0) {
+            return true;
+        }
+        if (stats.isOpaquePicture()) {
+            return false;
+        }
+        if (reportedGrayscale) {
+            return true;
+        }
+        if (stats.grayFraction >= 0.82f) {
+            return true;
+        }
+        // Transparent-background icons that are near-white or near-black vanish on light/dark
+        // status bars if left untinted; let DarkIconDispatcher colorize them.
+        return stats.avgLuminance >= 0.78d || stats.avgLuminance <= 0.16d;
+    }
+
+    private static boolean isDrawableGrayscaleDirect(
+            Drawable drawable,
             Context ctx,
-            Class<?> notifUtilsClass,
             Class<?> contrastUtilClass
     ) {
-        if (notifUtilsClass != null && contrastUtilClass != null && ctx != null) {
+        Drawable unwrapped = unwrapDrawable(drawable);
+        if (contrastUtilClass != null && ctx != null && unwrapped != null) {
             try {
                 Object contrastUtil = HookValues.invokeStatic(
                         contrastUtilClass, "getInstance", ctx.getApplicationContext());
                 if (contrastUtil != null) {
-                    Object result = HookValues.invokeStatic(
-                            notifUtilsClass, "isGrayscale", iconView, contrastUtil);
+                    Object result = HookValues.invoke(contrastUtil, "isGrayscaleIcon", unwrapped);
                     if (result instanceof Boolean) {
                         return ((Boolean) result).booleanValue();
                     }
@@ -295,7 +418,196 @@ public final class SystemUiAdapter implements HostAdapter {
             } catch (Throwable ignored) {
             }
         }
-        return true;
+        return unwrapped instanceof VectorDrawable;
+    }
+
+    private static Drawable unwrapDrawable(Drawable drawable) {
+        Drawable current = drawable;
+        for (int depth = 0; depth < 4 && current instanceof DrawableWrapper; depth++) {
+            Drawable inner = ((DrawableWrapper) current).getDrawable();
+            if (inner == null) {
+                break;
+            }
+            current = inner;
+        }
+        return current;
+    }
+
+    private static void clearGrayscaleTag(Object viewObj) {
+        if (!(viewObj instanceof View)) {
+            return;
+        }
+        View view = (View) viewObj;
+        Context ctx = view.getContext();
+        if (ctx == null) {
+            return;
+        }
+        try {
+            int tagId = ctx.getResources().getIdentifier(
+                    "icon_is_grayscale", "id", "com.android.systemui");
+            if (tagId != 0) {
+                view.setTag(tagId, null);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean hasVisiblePixels(Drawable drawable) {
+        return analyzeDrawable(drawable, 0xFFFFFFFF).visibleCount > 0;
+    }
+
+    private static final class IconVisualStats {
+        final int visibleCount;
+        final float transparentFraction;
+        final float grayFraction;
+        final float readableFraction;
+        final double avgLuminance;
+        final double minLuminance;
+        final double maxLuminance;
+
+        IconVisualStats(
+                int visibleCount,
+                float transparentFraction,
+                float grayFraction,
+                float readableFraction,
+                double avgLuminance,
+                double minLuminance,
+                double maxLuminance
+        ) {
+            this.visibleCount = visibleCount;
+            this.transparentFraction = transparentFraction;
+            this.grayFraction = grayFraction;
+            this.readableFraction = readableFraction;
+            this.avgLuminance = avgLuminance;
+            this.minLuminance = minLuminance;
+            this.maxLuminance = maxLuminance;
+        }
+
+        boolean isOpaquePicture() {
+            return transparentFraction < 0.03f && (maxLuminance - minLuminance) >= 0.20d;
+        }
+    }
+
+    private static IconVisualStats analyzeDrawable(Drawable drawable, int bgColor) {
+        final int size = 24;
+        final int total = size * size;
+        Bitmap sample = null;
+        Bitmap swCopy = null;
+        Rect savedBounds = null;
+        try {
+            sample = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(sample);
+            Drawable unwrapped = unwrapDrawable(drawable);
+            if (unwrapped instanceof BitmapDrawable) {
+                Bitmap bm = ((BitmapDrawable) unwrapped).getBitmap();
+                if (bm != null && !bm.isRecycled()) {
+                    Bitmap src = bm;
+                    if (bm.getConfig() == Bitmap.Config.HARDWARE) {
+                        swCopy = bm.copy(Bitmap.Config.ARGB_8888, false);
+                        src = swCopy;
+                    }
+                    if (src != null) {
+                        canvas.drawBitmap(src, null, new Rect(0, 0, size, size), null);
+                    }
+                }
+            } else {
+                savedBounds = drawable.copyBounds();
+                drawable.setBounds(0, 0, size, size);
+                drawable.draw(canvas);
+            }
+
+            int[] pixels = new int[total];
+            sample.getPixels(pixels, 0, size, 0, 0, size, size);
+
+            int visible = 0;
+            int transparent = 0;
+            int gray = 0;
+            int readable = 0;
+            double lumSum = 0.0d;
+            double minLum = 1.0d;
+            double maxLum = 0.0d;
+            double bgLum = relativeLuminance(bgColor);
+
+            for (int pixel : pixels) {
+                int a = Color.alpha(pixel);
+                if (a < 220) {
+                    transparent++;
+                }
+                if (a < 40) {
+                    continue;
+                }
+                visible++;
+                int r = Color.red(pixel);
+                int g = Color.green(pixel);
+                int b = Color.blue(pixel);
+                int maxCh = Math.max(r, Math.max(g, b));
+                int minCh = Math.min(r, Math.min(g, b));
+                if (maxCh - minCh <= 32) {
+                    gray++;
+                }
+                double lum = relativeLuminance(pixel);
+                lumSum += lum;
+                if (lum < minLum) {
+                    minLum = lum;
+                }
+                if (lum > maxLum) {
+                    maxLum = lum;
+                }
+                double lighter = Math.max(lum, bgLum);
+                double darker = Math.min(lum, bgLum);
+                if (((lighter + 0.05d) / (darker + 0.05d)) >= 2.2d) {
+                    readable++;
+                }
+            }
+
+            if (visible == 0) {
+                return new IconVisualStats(0, 1.0f, 1.0f, 0.0f, 1.0d, 1.0d, 1.0d);
+            }
+            return new IconVisualStats(
+                    visible,
+                    transparent / (float) total,
+                    gray / (float) visible,
+                    readable / (float) visible,
+                    lumSum / visible,
+                    minLum,
+                    maxLum
+            );
+        } catch (Throwable ignored) {
+            return new IconVisualStats(total, 0.5f, 1.0f, 0.0f, 1.0d, 1.0d, 1.0d);
+        } finally {
+            if (savedBounds != null) {
+                try {
+                    drawable.setBounds(savedBounds);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (swCopy != null && !swCopy.isRecycled()) {
+                swCopy.recycle();
+            }
+            if (sample != null && !sample.isRecycled()) {
+                sample.recycle();
+            }
+        }
+    }
+
+    private static StatusBarNotification extractStatusBarNotification(Object rowObj) {
+        if (rowObj == null) {
+            return null;
+        }
+        try {
+            Object entry = HookValues.invokeNoArg(rowObj, "getEntry");
+            if (entry == null) {
+                entry = HookValues.invokeNoArg(rowObj, "getEntryLegacy");
+            }
+            Object sbn = entry != null ? HookValues.invokeNoArg(entry, "getSbn") : null;
+            if (sbn == null) {
+                Object adapter = HookValues.invokeNoArg(rowObj, "getEntryAdapter");
+                sbn = adapter != null ? HookValues.invokeNoArg(adapter, "getSbn") : null;
+            }
+            return sbn instanceof StatusBarNotification ? (StatusBarNotification) sbn : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static int resolveNotificationCardBackground(View container, Context ctx) {
