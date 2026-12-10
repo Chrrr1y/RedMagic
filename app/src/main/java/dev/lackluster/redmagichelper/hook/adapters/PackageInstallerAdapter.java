@@ -1,8 +1,10 @@
 package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Bundle;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
@@ -67,13 +69,7 @@ public final class PackageInstallerAdapter implements HostAdapter {
         }
 
         installSkipScanHook(session);
-
-        if (session.config().getBoolean("cts_test_installer", false)) {
-            Class<?> installStart = session.findOptionalClass("com.android.packageinstaller.InstallStart");
-            if (installStart != null) {
-                session.hook(installStart, "getCallingPackageNameForUid", chain -> "zuji.cts", int.class);
-            }
-        }
+        installCtsInstallerHook(session);
 
         if (session.config().getBoolean("package_update_system_app", false)
                 || session.config().getBoolean("others_package_update_system_app", false)) {
@@ -103,10 +99,26 @@ public final class PackageInstallerAdapter implements HostAdapter {
         if (stagingClass != null) {
             Class<?> uriClass = android.net.Uri.class;
             session.hook(stagingClass, "installScanningInit", chain -> {
-                if (!session.config().getBoolean("skip_pkg_scan", false)) {
+                boolean ctsMode = session.config().getBoolean("cts_test_installer", false);
+                boolean skipScan = session.config().getBoolean("skip_pkg_scan", false);
+                if (!ctsMode && !skipScan) {
                     return chain.proceed();
                 }
                 Object staging = chain.getThisObject();
+                if (ctsMode) {
+                    if (staging instanceof Activity && ((Activity) staging).getIntent() != null) {
+                        ((Activity) staging).getIntent().putExtra("isCtsInstall", true);
+                    }
+                    try {
+                        Method delete = staging.getClass().getDeclaredMethod("gotoDeleteStagedFile");
+                        delete.setAccessible(true);
+                        delete.invoke(staging);
+                        session.log("PACKAGE_INSTALLER_CTS_SKIP_STAGING_SCAN");
+                        return null;
+                    } catch (Throwable t) {
+                        session.log("PACKAGE_INSTALLER_CTS_SKIP_STAGING_SCAN_FALLBACK error=" + t.getMessage());
+                    }
+                }
                 android.net.Uri uri = (android.net.Uri) chain.getArgs().get(0);
                 session.logSmali("Lcom/android/packageinstaller/InstallStaging;->installScanningInit(Landroid/net/Uri;)V",
                         "INTERCEPT: Bypassing virus scan service & latch delay");
@@ -186,10 +198,15 @@ public final class PackageInstallerAdapter implements HostAdapter {
         Class<?> scanningClass = session.findOptionalClass("com.android.packageinstaller.InstallScanning");
         if (scanningClass != null) {
             session.hook(scanningClass, "onResume", chain -> {
-                if (!session.config().getBoolean("skip_pkg_scan", false)) {
+                if (!session.config().getBoolean("skip_pkg_scan", false)
+                        && !session.config().getBoolean("cts_test_installer", false)) {
                     return chain.proceed();
                 }
                 Object scanning = chain.getThisObject();
+                if (session.config().getBoolean("cts_test_installer", false)
+                        && scanning instanceof Activity && ((Activity) scanning).getIntent() != null) {
+                    ((Activity) scanning).getIntent().putExtra("isCtsInstall", true);
+                }
                 session.logSmali("Lcom/android/packageinstaller/InstallScanning;->onResume()V",
                         "INTERCEPT: Bypassing InstallScanning async scan");
                 try {
@@ -251,6 +268,107 @@ public final class PackageInstallerAdapter implements HostAdapter {
                     return result;
                 });
             }
+        }
+    }
+
+    /**
+     * Routes all package-installer entry points (InstallStart, InstallStaging,
+     * DeleteStagedFileOnResult, InstallScanning, InstallInstalling) through AOSP's
+     * clean CTS dialogs (CtsPackageInstallerActivity / CtsInstallSuccess / CtsInstallFailed),
+     * even when originatingUid == -1 or Flags.usePiaV2() would otherwise divert the flow.
+     */
+    private static void installCtsInstallerHook(HookSession session) {
+        Class<?> pmFlags = session.findOptionalClass("android.content.pm.Flags");
+        if (pmFlags != null && !session.findMethods(pmFlags, "usePiaV2").isEmpty()) {
+            session.hook(pmFlags, "usePiaV2", chain -> {
+                if (session.config().getBoolean("cts_test_installer", false)) {
+                    return Boolean.FALSE;
+                }
+                return chain.proceed();
+            });
+        }
+
+        Class<?> installStart = session.findOptionalClass("com.android.packageinstaller.InstallStart");
+        if (installStart != null) {
+            session.hook(installStart, "getCallingPackageNameForUid", chain -> {
+                if (session.config().getBoolean("cts_test_installer", false)) {
+                    return "com.android.cts.installer";
+                }
+                return chain.proceed();
+            }, int.class);
+        }
+
+        Class<?> adUtil = session.findOptionalClass("com.android.packageinstaller.ad.AdUtil");
+        if (adUtil != null && !session.findMethods(adUtil, "isAdSwitchOn", Context.class).isEmpty()) {
+            session.hook(adUtil, "isAdSwitchOn", chain -> {
+                if (session.config().getBoolean("cts_test_installer", false)) {
+                    return Boolean.FALSE;
+                }
+                return chain.proceed();
+            }, Context.class);
+        }
+
+        for (String activityName : new String[]{
+                "com.android.packageinstaller.DeleteStagedFileOnResult",
+                "com.android.packageinstaller.InstallInstalling"
+        }) {
+            Class<?> actClass = session.findOptionalClass(activityName);
+            if (actClass != null) {
+                session.hook(actClass, "onCreate", chain -> {
+                    if (session.config().getBoolean("cts_test_installer", false)) {
+                        Object owner = chain.getThisObject();
+                        if (owner instanceof Activity && ((Activity) owner).getIntent() != null) {
+                            ((Activity) owner).getIntent().putExtra("isCtsInstall", true);
+                        }
+                    }
+                    return chain.proceed();
+                }, Bundle.class);
+            }
+        }
+
+        session.hook(Activity.class, "startActivityForResult", chain -> {
+            if (session.config().getBoolean("cts_test_installer", false)) {
+                Object owner = chain.getThisObject();
+                Object arg0 = HookValues.arg(chain, 0);
+                if (owner instanceof Activity && arg0 instanceof Intent && isCtsRouteSource(owner)) {
+                    rewriteIntentForCts((Intent) arg0);
+                }
+            }
+            return chain.proceed();
+        }, Intent.class, int.class, Bundle.class);
+
+        session.log("PACKAGE_INSTALLER_CTS_HOOKS_INSTALLED");
+    }
+
+    private static boolean isCtsRouteSource(Object owner) {
+        String name = owner.getClass().getName();
+        return "com.android.packageinstaller.InstallStart".equals(name)
+                || "com.android.packageinstaller.InstallStaging".equals(name)
+                || "com.android.packageinstaller.InstallScanning".equals(name)
+                || "com.android.packageinstaller.DeleteStagedFileOnResult".equals(name)
+                || "com.android.packageinstaller.InstallInstalling".equals(name);
+    }
+
+    private static void rewriteIntentForCts(Intent intent) {
+        ComponentName component = intent.getComponent();
+        if (component == null || !"com.android.packageinstaller".equals(component.getPackageName())) {
+            return;
+        }
+        intent.putExtra("isCtsInstall", true);
+        String target = component.getClassName();
+        if ("com.android.packageinstaller.PackageInstallerActivity".equals(target)
+                || "com.android.packageinstaller.InstallScanning".equals(target)) {
+            intent.setComponent(new ComponentName(
+                    "com.android.packageinstaller",
+                    "com.android.packageinstaller.CtsPackageInstallerActivity"));
+        } else if ("com.android.packageinstaller.InstallSuccess".equals(target)) {
+            intent.setComponent(new ComponentName(
+                    "com.android.packageinstaller",
+                    "com.android.packageinstaller.CtsInstallSuccess"));
+        } else if ("com.android.packageinstaller.InstallFailed".equals(target)) {
+            intent.setComponent(new ComponentName(
+                    "com.android.packageinstaller",
+                    "com.android.packageinstaller.CtsInstallFailed"));
         }
     }
 

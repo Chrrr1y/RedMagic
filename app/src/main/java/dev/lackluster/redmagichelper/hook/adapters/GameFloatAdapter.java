@@ -14,16 +14,17 @@ public final class GameFloatAdapter implements HostAdapter {
     @Override
     public void install(HookSession session) {
         boolean forceOverlay = session.config().getBoolean("game_force_overlay_capability", false);
-        boolean hidePrompt = session.config().getBoolean("game_space_devil_mode_hide_prompt", false);
+        boolean hideChickenDialog = session.config().getBoolean("hide_chicken_mode_dialog", false);
         boolean audioEqualizerAllGames = session.config().gameAudioEqualizerAllGames();
-        if (!forceOverlay && !hidePrompt && !audioEqualizerAllGames) {
+        if (!forceOverlay && !hideChickenDialog && !audioEqualizerAllGames) {
             session.log("GAME_FEATURES_DISABLED");
             return;
         }
-        if (hidePrompt) {
+        if (hideChickenDialog) {
             Class<?> dialog = session.findClass(
                     "cn.zte.gamefloat.gamekeys.entity.GameChickenModeDialog$ChickenModeDialog");
             session.hook(dialog, "show", chain -> null);
+            session.log("GAME_FLOAT_CHICKEN_MODE_DIALOG_HIDDEN");
         }
         if (forceOverlay) {
             Class<?> floatUtil = session.findOptionalClass("cn.zte.gamefloat.utils.FloatWindowUtils");

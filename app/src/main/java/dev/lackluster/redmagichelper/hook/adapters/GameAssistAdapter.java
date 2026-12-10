@@ -44,13 +44,12 @@ public final class GameAssistAdapter implements HostAdapter {
         boolean voiceUnfreeze = session.config().getBoolean("game_magic_voice_unfreeze", false);
         boolean soundUnfreeze = session.config().getBoolean("game_space_sound_effects_unfreeze", false);
         boolean audioEqualizerAllGames = session.config().gameAudioEqualizerAllGames();
-        boolean sightUnfreeze = session.config().getBoolean("game_sight_assist_unfreeze", false);
         boolean freeformUnfreeze = session.config().getBoolean(
                 "game_allow_third_party_freeform", false);
         boolean safeFeatureGate = globalBlacklistBypass || shoulderEnabled || comboEnabled
                 || superResolutionUnlimited || vibrationUnlimited || forceOverlay
                 || voiceUnfreeze || soundUnfreeze || audioEqualizerAllGames
-                || sightUnfreeze || freeformUnfreeze || suppressSuperResolutionToasts;
+                || freeformUnfreeze || suppressSuperResolutionToasts;
         if (!safeFeatureGate) {
             session.log("GAME_FEATURES_DISABLED");
             return;

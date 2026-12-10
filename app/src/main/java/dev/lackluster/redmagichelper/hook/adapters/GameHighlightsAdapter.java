@@ -7,8 +7,7 @@ import dev.lackluster.redmagichelper.hook.HookSession;
 public final class GameHighlightsAdapter implements HostAdapter {
     @Override
     public void install(HookSession session) {
-        if (!session.config().getBoolean("disable_flag_secure_enhanced", false)
-                && !session.config().getBoolean("disable_flag_secure", false)) {
+        if (!session.config().getBoolean("disable_flag_secure", false)) {
             session.log("GAME_HIGHLIGHTS_SCREEN_CAPTURE_DISABLED");
             return;
         }

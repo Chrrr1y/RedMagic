@@ -3214,9 +3214,8 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "statusbar_notif_max",
     "statusbar_notif_max_value",
     "remove_alert_windows_notification",
-    "volume_disable_safety_warning",
-    "disable_flag_secure",
-    "disable_flag_secure_enhanced" -> listOf("com.android.systemui")
+    "volume_disable_safety_warning" -> listOf("com.android.systemui")
+    "disable_flag_secure" -> listOf("com.android.systemui", "cn.nubia.gamehighlights")
 
     // 通用与游戏
     "game_force_overlay_capability" -> listOf(
@@ -3243,10 +3242,6 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
         "cn.nubia.gamelauncher",
         "cn.zte.gamefloat"
     )
-    "game_sight_assist_unfreeze" -> listOf(
-        "cn.nubia.gameassist",
-        "cn.zte.gamefloat"
-    )
     "game_shoulder_key_enabled" -> listOf(
         "cn.nubia.gamelauncher",
         "com.nubia.tgkservice",
@@ -3269,11 +3264,12 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
         "cn.nubia.gamelauncher",
         "cn.nubia.gameassist"
     )
-    "acive_mode_switch",
-    "game_super_resolution_unlimited_apps",
-    "game_space_devil_mode_hide_prompt" -> listOf(
+    "game_super_resolution_unlimited_apps" -> listOf(
         "cn.nubia.gamelauncher",
         "cn.nubia.gameassist"
+    )
+    "hide_chicken_mode_dialog" -> listOf(
+        "cn.zte.gamefloat"
     )
     "game_space_combo_speed_enabled",
     "game_space_combo_speed_rate" -> listOf(
@@ -3342,9 +3338,6 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "remove_restrictions_window_number" -> listOf("com.zte.recommend", "com.android.systemui")
 
     "android_remove_intent_hijack_content" -> listOf("com.android.packageinstaller")
-
-    "system_framework_lock_screen_timeout",
-    "system_framework_lock_screen_timeout_value" -> listOf("com.android.settings", "com.android.systemui")
 
     // 其他功能与 NFC
     "mute_nfc_sound",

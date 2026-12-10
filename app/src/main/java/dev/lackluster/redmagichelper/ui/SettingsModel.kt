@@ -172,12 +172,7 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
         SettingItem.Toggle(
             "屏幕录制忽略 FLAG_SECURE",
             "disable_flag_secure",
-            "允许在受保护页面（如隐私、密码界面）进行截图或录屏\n涉及隐私安全，请谨慎开启"
-        ),
-        SettingItem.Toggle(
-            "屏幕录制增强忽略 FLAG_SECURE",
-            "disable_flag_secure_enhanced",
-            "进一步扩大系统截屏与录屏策略放行范围\n仅在常规选项无效时按需开启"
+            "允许在受保护页面（如隐私、密码界面）截图与录屏，并同步放行系统截屏缓冲策略\n涉及隐私安全，请谨慎开启"
         )
     ),
     SettingCategory.GAMING to listOf(
@@ -207,11 +202,6 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             "解除游戏助手均衡器的 DTS 与白名单限制，所有游戏均可呼出并调节均衡器"
         ),
         SettingItem.Toggle(
-            "准星助手全机型解锁",
-            "game_sight_assist_unfreeze",
-            "解除准星辅助机型限制，支持自定义十字准星悬浮窗"
-        ),
-        SettingItem.Toggle(
             "游戏空间肩键解锁",
             "game_shoulder_key_enabled",
             "放行游戏空间与游戏助手的肩键及辅助线入口，绕过内置游戏黑名单"
@@ -225,11 +215,6 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             unit = "×",
             summary = "在低、中、高档位基础上倍增连点频率\n例如高档默认值将由 10 提升至 20",
             dependencyKey = "game_shoulder_key_enabled"
-        ),
-        SettingItem.Toggle(
-            "游戏空间主动模式解锁",
-            "acive_mode_switch",
-            "解除游戏空间主动模式的机型与白名单限制"
         ),
         SettingItem.Toggle(
             "超境模式与插帧允许所有应用",
@@ -252,16 +237,6 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             "解除游戏助手 4D 震感的应用白名单限制，所有应用均可显示并开启"
         ),
         SettingItem.Toggle(
-            "游戏空间强制全屏横屏",
-            "force_landscape_gamespace",
-            "修复系统更新后游戏空间偶发的旋转异常，强制保持全屏横屏显示"
-        ),
-        SettingItem.Toggle(
-            "禁用游戏投屏悬浮图标",
-            "disable_screen_projection_floating_icon",
-            "隐藏游戏投屏期间常驻在屏幕边缘的浮动悬浮球"
-        ),
-        SettingItem.Toggle(
             "隐藏吃鸡模式连招弹窗",
             "hide_chicken_mode_dialog",
             "启用连招功能时不再弹出吃鸡模式安全风险提示弹窗"
@@ -277,11 +252,6 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             1,
             "连招执行加速倍率，可设置范围 1–10",
             "game_space_combo_speed_enabled"
-        ),
-        SettingItem.Toggle(
-            "隐藏破坏神模式退出提示",
-            "game_space_devil_mode_hide_prompt",
-            "退出破坏神模式时跳过二次确认对话框"
         ),
         SettingItem.Toggle(
             "AI 触发器总开关",
@@ -497,18 +467,6 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             "意图劫持兼容与原生分享",
             "android_remove_intent_hijack_content",
             "去除安装应用强制跳转官方安装器，并还原系统原生分享面板"
-        ),
-        SettingItem.Toggle(
-            "系统锁屏超时改写",
-            "system_framework_lock_screen_timeout",
-            "开启后可自定义系统空闲自动锁屏的等待时长"
-        ),
-        SettingItem.Number(
-            "系统锁屏超时（分钟）",
-            "system_framework_lock_screen_timeout_value",
-            10,
-            "设置系统空闲后自动锁屏的分钟数，默认 10 分钟",
-            "system_framework_lock_screen_timeout"
         )
     ),
     SettingCategory.OTHERS to listOf(

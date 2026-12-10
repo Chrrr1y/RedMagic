@@ -60,10 +60,7 @@ public final class SystemServerAdapter implements HostAdapter {
             }
         }
 
-        boolean disableSecure = session.config().getBoolean("disable_flag_secure", false);
-        boolean disableSecureEnhanced = session.config().getBoolean(
-                "disable_flag_secure_enhanced", false);
-        if (disableSecure || disableSecureEnhanced) {
+        if (session.config().getBoolean("disable_flag_secure", false)) {
             Class<?> windowState = session.findClass(
                     "com.android.server.wm.WindowState",
                     "com.android.server.wm.WindowStateAnimator"
@@ -77,20 +74,18 @@ public final class SystemServerAdapter implements HostAdapter {
                 return Boolean.FALSE;
             });
 
-            if (disableSecureEnhanced) {
-                Class<?> buffer = session.findClass(
-                        "android.window.ScreenCapture$ScreenshotHardwareBuffer");
-                session.hook(buffer, "containsSecureLayers", chain -> Boolean.FALSE);
-                // API 36 on this ROM folded the internal entry points into
-                // ScreenCapture and no longer ships ScreenCaptureInternal.
-                // Keep this optional so the valid ScreenCapture hooks below
-                // remain usable without a false capability failure.
-                Class<?> captureInternal = session.findOptionalClass(
-                        "android.window.ScreenCaptureInternal");
-                Class<?> capture = session.findClass("android.window.ScreenCapture");
-                installCapturePolicyHooks(session, captureInternal);
-                installCapturePolicyHooks(session, capture);
-            }
+            Class<?> buffer = session.findClass(
+                    "android.window.ScreenCapture$ScreenshotHardwareBuffer");
+            session.hook(buffer, "containsSecureLayers", chain -> Boolean.FALSE);
+            // API 36 on this ROM folded the internal entry points into
+            // ScreenCapture and no longer ships ScreenCaptureInternal.
+            // Keep this optional so the valid ScreenCapture hooks below
+            // remain usable without a false capability failure.
+            Class<?> captureInternal = session.findOptionalClass(
+                    "android.window.ScreenCaptureInternal");
+            Class<?> capture = session.findClass("android.window.ScreenCapture");
+            installCapturePolicyHooks(session, captureInternal);
+            installCapturePolicyHooks(session, capture);
         }
 
         if (session.config().getBoolean("android_remove_intent_hijack_content", false)) {
@@ -126,33 +121,6 @@ public final class SystemServerAdapter implements HostAdapter {
             Class<?> atm = session.findOptionalClass("com.android.server.wm.ActivityTaskManagerService");
             if (atm != null) {
                 session.hook(atm, "isReachWrMaxSizeForMulti", chain -> Boolean.FALSE);
-            }
-        }
-
-        if (session.config().getBoolean("system_framework_lock_screen_timeout", false)) {
-            Class<?> power = session.findClass("com.android.server.power.PowerManagerService");
-            int timeout = Math.max(1, session.config().getInt(
-                    "system_framework_lock_screen_timeout_value", 10));
-            long timeoutMillis = timeout * 60_000L;
-            // Android 16's vendor service has two real declarations: the
-            // framework calculation receives two long values, while the ZTE
-            // policy path is a separate no-arg method. Hook whichever
-            // declaration the ROM exposes, and retain the old no-arg path for
-            // earlier builds without generating a false missing-method log.
-            if (!session.findMethods(power, "getScreenOffTimeoutLocked",
-                    long.class, long.class).isEmpty()) {
-                session.hook(power, "getScreenOffTimeoutLocked",
-                        chain -> timeoutMillis, long.class, long.class);
-            }
-            for (Method method : session.findMethods(power, "getScreenOffTimeoutLockedZte")) {
-                if (method.getParameterTypes().length == 0) {
-                    session.hook(method, chain -> timeoutMillis);
-                }
-            }
-            for (Method method : session.findMethods(power, "getScreenOffTimeoutLocked")) {
-                if (method.getParameterTypes().length == 0) {
-                    session.hook(method, chain -> timeoutMillis);
-                }
             }
         }
 

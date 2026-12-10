@@ -28,6 +28,8 @@ public final class HelperApplication extends Application {
     private static final String FEATURE_DEFAULTS_MIGRATION = "rmh_feature_defaults_v4";
     private static final String GAME_WINDOW_SETTINGS_MIGRATION =
             "rmh_game_window_capabilities_migration_v1";
+    private static final String SETTINGS_CLEANUP_MIGRATION =
+            "rmh_settings_cleanup_migration_v1";
     private static final AtomicBoolean REMOTE_BIND_ERROR_REPORTED = new AtomicBoolean();
     private static final AtomicBoolean REMOTE_SYNC_ERROR_REPORTED = new AtomicBoolean();
     private static final ExecutorService REMOTE_SYNC_EXECUTOR =
@@ -71,6 +73,7 @@ public final class HelperApplication extends Application {
         REMOTE_SYNC_EXECUTOR.execute(() -> {
             migrateRequestedFeatureDefaults(localPreferences);
             migrateLegacyGameWindowSettings(localPreferences);
+            migrateRemovedAndMergedSettings(localPreferences);
         });
 
         XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
@@ -144,6 +147,31 @@ public final class HelperApplication extends Application {
         editor.putBoolean("game_fuction_unfreeze_switch", false)
                 .putBoolean("force_freeform_gamespace", false)
                 .putBoolean(GAME_WINDOW_SETTINGS_MIGRATION, true)
+                .apply();
+    }
+
+    /** Migrate merged FLAG_SECURE / chicken-mode keys and prune retired dead preferences once. */
+    private static void migrateRemovedAndMergedSettings(SharedPreferences preferences) {
+        if (preferences.getBoolean(SETTINGS_CLEANUP_MIGRATION, false)) {
+            return;
+        }
+        SharedPreferences.Editor editor = preferences.edit();
+        if (preferences.getBoolean("disable_flag_secure_enhanced", false)) {
+            editor.putBoolean("disable_flag_secure", true);
+        }
+        if (preferences.getBoolean("game_space_devil_mode_hide_prompt", false)
+                && !preferences.contains("hide_chicken_mode_dialog")) {
+            editor.putBoolean("hide_chicken_mode_dialog", true);
+        }
+        editor.remove("disable_flag_secure_enhanced")
+                .remove("game_space_devil_mode_hide_prompt")
+                .remove("acive_mode_switch")
+                .remove("force_landscape_gamespace")
+                .remove("disable_screen_projection_floating_icon")
+                .remove("game_sight_assist_unfreeze")
+                .remove("system_framework_lock_screen_timeout")
+                .remove("system_framework_lock_screen_timeout_value")
+                .putBoolean(SETTINGS_CLEANUP_MIGRATION, true)
                 .apply();
     }
 

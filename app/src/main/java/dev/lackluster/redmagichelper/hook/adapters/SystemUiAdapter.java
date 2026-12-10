@@ -74,8 +74,7 @@ public final class SystemUiAdapter implements HostAdapter {
             Class<?> volume = session.findClass("com.android.systemui.volume.VolumeDialogImpl");
             session.hook(volume, "showSafetyWarningH", chain -> null, int.class);
         }
-        if (config.getBoolean("disable_flag_secure", false)
-                || config.getBoolean("disable_flag_secure_enhanced", false)) {
+        if (config.getBoolean("disable_flag_secure", false)) {
             installFlagSecureBypass(session);
         }
         if (config.getBoolean("remove_alert_windows_notification", false)) {
