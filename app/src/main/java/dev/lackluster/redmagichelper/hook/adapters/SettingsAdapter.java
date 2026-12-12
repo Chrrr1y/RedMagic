@@ -27,9 +27,12 @@ public final class SettingsAdapter implements HostAdapter {
             session.hook(controller, "isAvailable", chain -> Boolean.FALSE);
         }
 
-        if (session.config().getBoolean(
-                "disable_usb_installation_and_switch_account_verification", false)) {
-            installAdbInstallBypass(session);
+        boolean bypassUsbInstallAuth = session.config().getBoolean(
+                "disable_usb_installation_and_switch_account_verification", false);
+        boolean forceEnableUsbInstall = session.config().getBoolean(
+                "force_enable_usb_install", false);
+        if (bypassUsbInstallAuth || forceEnableUsbInstall) {
+            installAdbInstallBypass(session, bypassUsbInstallAuth, forceEnableUsbInstall);
         }
 
         if (session.config().getBoolean("automatic_screen_off", false)) {
@@ -53,78 +56,113 @@ public final class SettingsAdapter implements HostAdapter {
         session.log("SETTINGS_CAPABILITY_SCAN_COMPLETE");
     }
 
-    private static void installAdbInstallBypass(HookSession session) {
+    private static void installAdbInstallBypass(
+            HookSession session,
+            boolean bypassAuth,
+            boolean forceEnable
+    ) {
         Class<?> adb = session.findClass(
                 "com.zte.settings.development.EnableAdbInstallPreferenceController");
         if (adb == null) {
             return;
         }
 
-        // Force the USB installation setting to always be available and visible
-        session.hook(adb, "isAvailable", chain -> Boolean.TRUE);
-        session.hook(adb, "getAvailabilityStatus", chain -> 0);
+        if (bypassAuth) {
+            // Force the USB installation setting to always be available and visible
+            session.hook(adb, "isAvailable", chain -> Boolean.TRUE);
+            session.hook(adb, "getAvailabilityStatus", chain -> 0);
+        }
 
         // Intercept preference switch clicks and state updates
         Class<?> prefClass = session.findClass("androidx.preference.Preference");
         if (prefClass != null) {
             session.hook(adb, "updateState", chain -> {
+                if (forceEnable) {
+                    Object controller = chain.getThisObject();
+                    Object pref = HookValues.arg(chain, 0);
+                    Context context = (Context) HookValues.readField(controller, "mContext");
+                    if (context == null && pref != null) {
+                        context = (Context) HookValues.invokeNoArg(pref, "getContext");
+                    }
+                    if (context != null) {
+                        try {
+                            if (android.provider.Settings.System.getInt(
+                                    context.getContentResolver(), "adb_install_enabled", 0) != 1) {
+                                android.provider.Settings.System.putInt(
+                                        context.getContentResolver(), "adb_install_enabled", 1);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
                 chain.proceed();
                 List<Object> args = chain.getArgs();
                 if (args != null && !args.isEmpty()) {
                     Object pref = args.get(0);
                     if (pref != null) {
-                        try {
-                            Method setEnabledMethod = pref.getClass().getMethod("setEnabled", boolean.class);
-                            setEnabledMethod.invoke(pref, true);
-                        } catch (Throwable ignored) {}
+                        if (bypassAuth) {
+                            try {
+                                Method setEnabledMethod = pref.getClass().getMethod("setEnabled", boolean.class);
+                                setEnabledMethod.invoke(pref, true);
+                            } catch (Throwable ignored) {}
+                        }
+                        if (forceEnable) {
+                            try {
+                                Method setCheckedMethod = pref.getClass().getMethod("setChecked", boolean.class);
+                                setCheckedMethod.invoke(pref, true);
+                            } catch (Throwable ignored) {}
+                        }
                     }
                 }
                 return null;
             }, prefClass);
 
-            session.hook(adb, "handlePreferenceTreeClick", chain -> {
-                Object pref = chain.getArgs().get(0);
-                if (pref != null) {
-                    Object key = HookValues.invokeNoArg(pref, "getKey");
-                    if ("enable_adb_install".equals(key)) {
-                        Object controller = chain.getThisObject();
-                        Object switchPref = HookValues.readField(controller, "mEnableAdbInstall");
-                        if (switchPref == null) {
-                            switchPref = pref;
+            if (bypassAuth) {
+                session.hook(adb, "handlePreferenceTreeClick", chain -> {
+                    Object pref = chain.getArgs().get(0);
+                    if (pref != null) {
+                        Object key = HookValues.invokeNoArg(pref, "getKey");
+                        if ("enable_adb_install".equals(key)) {
+                            Object controller = chain.getThisObject();
+                            Object switchPref = HookValues.readField(controller, "mEnableAdbInstall");
+                            if (switchPref == null) {
+                                switchPref = pref;
+                            }
+                            Context context = (Context) HookValues.readField(controller, "mContext");
+                            if (context == null && switchPref != null) {
+                                context = (Context) HookValues.invokeNoArg(switchPref, "getContext");
+                            }
+                            int currentVal = 0;
+                            if (context != null) {
+                                try {
+                                    currentVal = android.provider.Settings.System.getInt(
+                                            context.getContentResolver(), "adb_install_enabled", 0);
+                                } catch (Throwable ignored) {}
+                            }
+                            boolean enable = (currentVal == 0);
+                            applyAdbInstallState(session, controller, switchPref, enable);
+                            return Boolean.TRUE;
                         }
-                        Context context = (Context) HookValues.readField(controller, "mContext");
-                        if (context == null && switchPref != null) {
-                            context = (Context) HookValues.invokeNoArg(switchPref, "getContext");
-                        }
-                        int currentVal = 0;
-                        if (context != null) {
-                            try {
-                                currentVal = android.provider.Settings.System.getInt(
-                                        context.getContentResolver(), "adb_install_enabled", 0);
-                            } catch (Throwable ignored) {}
-                        }
-                        boolean enable = (currentVal == 0);
-                        applyAdbInstallState(session, controller, switchPref, enable);
-                        return Boolean.TRUE;
                     }
-                }
-                return chain.proceed();
-            }, prefClass);
+                    return chain.proceed();
+                }, prefClass);
+            }
         }
 
-        // Direct bypass fallbacks for internal invocations
-        session.hook(adb, "launchAuthCompActivity", chain -> {
-            applyAdbInstallState(session, chain.getThisObject(), null, true);
-            return null;
-        });
-        session.hook(adb, "launchNubiaActivity", chain -> {
-            applyAdbInstallState(session, chain.getThisObject(), null, true);
-            return null;
-        });
-        session.hook(adb, "onActivityResult", chain -> {
-            applyAdbInstallState(session, chain.getThisObject(), null, true);
-            return Boolean.TRUE;
-        }, int.class, int.class, Intent.class);
+        if (bypassAuth) {
+            // Direct bypass fallbacks for internal invocations
+            session.hook(adb, "launchAuthCompActivity", chain -> {
+                applyAdbInstallState(session, chain.getThisObject(), null, true);
+                return null;
+            });
+            session.hook(adb, "launchNubiaActivity", chain -> {
+                applyAdbInstallState(session, chain.getThisObject(), null, true);
+                return null;
+            });
+            session.hook(adb, "onActivityResult", chain -> {
+                applyAdbInstallState(session, chain.getThisObject(), null, true);
+                return Boolean.TRUE;
+            }, int.class, int.class, Intent.class);
+        }
     }
 
     private static void applyAdbInstallState(

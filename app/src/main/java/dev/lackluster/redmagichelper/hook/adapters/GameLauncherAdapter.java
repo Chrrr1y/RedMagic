@@ -2,6 +2,7 @@ package dev.lackluster.redmagichelper.hook.adapters;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.os.Binder;
 import android.os.Handler;
 import android.os.Message;
 import android.provider.Settings;
@@ -16,6 +17,12 @@ public final class GameLauncherAdapter implements HostAdapter {
 
     @Override
     public void install(HookSession session) {
+        // Always guard ApplicationPackageManagerMifavor against user-999 -> user-0 fallback
+        // when called from user 0 (cn.nubia.gamelauncher), otherwise CardHelper.hasCloneApp()
+        // falsely detects every uncloned game as dual-app whenever Settings.Global.doubleapp_package_name
+        // contains cn.nubia.gamelauncher.
+        installDoubleAppFallbackGuard(session);
+
         boolean globalBlacklistBypass = session.config().getBoolean(
                 "game_safe_feature_gate", false);
         boolean shoulderEnabled = session.config().getBoolean(
@@ -369,6 +376,22 @@ public final class GameLauncherAdapter implements HostAdapter {
             return new java.util.ArrayList<>();
         }
         return value;
+    }
+
+    private static void installDoubleAppFallbackGuard(HookSession session) {
+        Class<?> apmMifavor = session.findOptionalClass(
+                "android.app.ApplicationPackageManagerMifavor");
+        if (apmMifavor == null) {
+            return;
+        }
+        session.hook(apmMifavor, "needFallbackForDoubleLayInner", chain -> {
+            int callingUserId = Binder.getCallingUid() / 100000;
+            if (callingUserId != 999) {
+                return Boolean.FALSE;
+            }
+            return chain.proceed();
+        }, Context.class, String.class, int.class);
+        session.log("GAME_LAUNCHER_DOUBLE_APP_FALLBACK_GUARDED");
     }
 
     private static boolean isIgnoredLinePackage(String pkg) {

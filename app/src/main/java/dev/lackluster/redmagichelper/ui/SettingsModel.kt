@@ -471,6 +471,21 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
     ),
     SettingCategory.OTHERS to listOf(
         SettingItem.Toggle(
+            "禁止系统遥测与云控上报",
+            "disable_telemetry",
+            "拦截 Analytics_ZTE（含 PeriodicWork）、ZteCloudUpdateProvider、AfterSale、AliveUpdate、Suggest 及系统服务（ZteTrack / AIManager）的定位、应用列表与使用习惯上报"
+        ),
+        SettingItem.Toggle(
+            "允许第三方 Root 安装（默认开启 USB 安装）",
+            "force_enable_usb_install",
+            "Hook AntiBrushingZteHook 绕过防刷机与 USB 安装校验并默认保持开启，Root 安装不再提示“请开启 USB 安装”（需重启系统生效）"
+        ),
+        SettingItem.Toggle(
+            "禁用 Cube 云控热更新通道",
+            "disable_cube_cloud_update",
+            "拦截 CubeService 云控热更新服务，阻止从 nubia.healthy 拉取配置覆写 /data/system/cube（需重启系统生效）"
+        ),
+        SettingItem.Toggle(
             "NFC 刷卡静音",
             "mute_nfc_sound",
             "感应或读取 NFC 卡片与标签时静音系统提示音"

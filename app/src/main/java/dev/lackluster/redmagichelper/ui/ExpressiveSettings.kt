@@ -1298,7 +1298,7 @@ fun getExpressiveItemShape(index: Int, count: Int): RoundedCornerShape {
 private fun SettingTitleText(
     text: String,
     color: Color = MaterialTheme.colorScheme.onSurface,
-    fontWeight: FontWeight = FontWeight.Medium,
+    fontWeight: FontWeight = FontWeight.SemiBold,
     maxLines: Int = Int.MAX_VALUE
 ) {
     Text(
@@ -1307,7 +1307,7 @@ private fun SettingTitleText(
             fontSize = 15.5.sp,
             lineHeight = 22.sp,
             fontWeight = fontWeight,
-            letterSpacing = 0.sp
+            letterSpacing = 0.1.sp
         ),
         color = color,
         maxLines = maxLines,
@@ -1320,8 +1320,9 @@ private fun SettingSummaryText(
     summary: String,
     topPadding: Dp = 4.dp,
     startPadding: Dp = 0.dp,
-    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    noteColor: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.76f),
+    endPadding: Dp = 0.dp,
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.86f),
+    noteColor: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
     maxLines: Int = Int.MAX_VALUE
 ) {
     val lines = remember(summary) {
@@ -1329,7 +1330,7 @@ private fun SettingSummaryText(
     }
     if (lines.isEmpty()) return
     Column(
-        modifier = Modifier.padding(top = topPadding, start = startPadding),
+        modifier = Modifier.padding(top = topPadding, start = startPadding, end = endPadding),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         lines.forEachIndexed { index, line ->
@@ -1338,15 +1339,15 @@ private fun SettingSummaryText(
                 text = line,
                 style = if (isNote) {
                     MaterialTheme.typography.bodySmall.copy(
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        letterSpacing = 0.1.sp
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.5.sp,
+                        letterSpacing = 0.15.sp
                     )
                 } else {
                     MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        letterSpacing = 0.1.sp
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.5.sp,
+                        letterSpacing = 0.15.sp
                     )
                 },
                 color = if (isNote) noteColor else color,
@@ -1580,16 +1581,20 @@ private fun ExpressiveActionItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 15.dp),
+                .padding(start = 20.dp, end = 18.dp, top = 16.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 SettingTitleText(text = setting.title)
                 setting.summary?.takeIf { it.isNotBlank() }?.let {
-                    SettingSummaryText(summary = it, topPadding = 4.dp)
+                    SettingSummaryText(summary = it, topPadding = 0.dp)
                 }
             }
-            Spacer(Modifier.width(14.dp))
             Icon(
                 painter = painterResource(R.drawable.ic_chevron_right),
                 contentDescription = null,
@@ -1630,16 +1635,20 @@ private fun ExpressiveToggleItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 15.dp),
+                .padding(start = 20.dp, end = 18.dp, top = 16.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 SettingTitleText(text = setting.title)
                 setting.summary?.takeIf { it.isNotBlank() }?.let {
-                    SettingSummaryText(summary = it, topPadding = 4.dp)
+                    SettingSummaryText(summary = it, topPadding = 0.dp)
                 }
             }
-            Spacer(Modifier.width(16.dp))
             Switch(
                 checked = checked,
                 onCheckedChange = update,
@@ -1686,7 +1695,7 @@ private fun ExpressiveNumberItem(
         shape = shape,
         color = colors.surfaceContainerLow
     ) {
-        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
             OutlinedTextField(
                 value = textValue,
                 onValueChange = {
@@ -1758,7 +1767,7 @@ private fun ExpressiveTextItem(
         shape = shape,
         color = colors.surfaceContainerLow
     ) {
-        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
             OutlinedTextField(
                 value = textValue,
                 onValueChange = {
@@ -1820,14 +1829,16 @@ private fun ExpressiveSliderItem(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 15.dp)
+                .padding(horizontal = 20.dp, vertical = 16.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                SettingTitleText(text = setting.title)
+                Box(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                    SettingTitleText(text = setting.title)
+                }
                 Surface(
                     color = colors.primaryContainer,
                     shape = RoundedCornerShape(10.dp)
@@ -3289,6 +3300,8 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     )
     "double_any_app",
     "rm_low_memory_limit" -> listOf(
+        "com.zte.cn.doubleapp",
+        "cn.nubia.gamelauncher",
         "com.android.settings",
         "com.zte.mifavor.launcher"
     )
@@ -3330,6 +3343,7 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "hide_evolution_mode_toggle" -> listOf("com.android.packageinstaller")
 
     "disable_usb_installation_and_switch_account_verification",
+    "force_enable_usb_install",
     "disable_attery_percentage_display_setting_option",
     "automatic_screen_off",
     "time_picker_period" -> listOf("com.android.settings")
@@ -3340,6 +3354,13 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "android_remove_intent_hijack_content" -> listOf("com.android.packageinstaller")
 
     // 其他功能与 NFC
+    "disable_telemetry" -> listOf(
+        "com.zte.analytics",
+        "com.zte.zteconfigupdate",
+        "cn.zte.aftersale",
+        "com.zte.aliveupdate",
+        "com.zte.mifavor.suggest"
+    )
     "mute_nfc_sound",
     "nfc_allow_screen_off_recognition" -> listOf("com.android.nfc")
 

@@ -1,11 +1,18 @@
 package dev.lackluster.redmagichelper.hook.adapters;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Binder;
 import android.os.Bundle;
 import android.provider.Settings;
 
+import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -27,9 +34,24 @@ public final class SystemServerAdapter implements HostAdapter {
             ThreadLocal.withInitial(() -> 0);
     private static final ThreadLocal<Context> ACTIVE_GFRC_CTRL_CONTEXT =
             new ThreadLocal<>();
+    private static final AtomicBoolean ADB_INSTALL_SETTING_APPLIED =
+            new AtomicBoolean(false);
 
     @Override
     public void install(HookSession session) {
+        // Always defend against polluted Settings.Global.doubleapp_package_name and ZTE's
+        // user-0 fallback bug in ApplicationPackageManagerMifavor so ShareSheet (ACTION_CHOOSER)
+        // and GameSpace never spuriously trigger Dual-App choosers.
+        installDoubleAppSanitizer(session);
+
+        if (session.config().getBoolean("force_enable_usb_install", false)) {
+            installForceEnableUsbInstall(session);
+        }
+
+        if (session.config().getBoolean("disable_telemetry", false)) {
+            installTelemetryBlocker(session);
+        }
+
         if (session.config().getBoolean("remove_alert_windows_notification", false)) {
             Class<?> notification = session.findClass("com.android.server.wm.AlertWindowNotification");
             session.hook(notification, "post", chain -> null);
@@ -206,9 +228,11 @@ public final class SystemServerAdapter implements HostAdapter {
         }
 
         // cubeserver.jar is loaded dynamically when SystemServiceManager starts CubeService.
-        // Defer ALL Cube GFRC hooks (capability E/N, resume gate N, and SM8750 input limit f0)
-        // through this single CubeService start hook.
-        installCubeServerHooks(session, superResolutionUnlimited);
+        // Defer ALL Cube hooks (GFRC capability E/N, SM8750 limit f0, and UpgradeService cloud
+        // update blocker) through this single CubeService start hook.
+        boolean disableCubeCloudUpdate = session.config().getBoolean(
+                "disable_cube_cloud_update", false);
+        installCubeServerHooks(session, superResolutionUnlimited, disableCubeCloudUpdate);
 
         boolean gameOverlayAllowed = session.config().getBoolean(
                 "game_force_overlay_capability", false);
@@ -249,6 +273,288 @@ public final class SystemServerAdapter implements HostAdapter {
         }
 
         session.log("SYSTEM_SERVER_CAPABILITY_SCAN_COMPLETE");
+    }
+
+    private static void installDoubleAppSanitizer(HookSession session) {
+        Class<?> apmMifavor = session.findOptionalClass(
+                "android.app.ApplicationPackageManagerMifavor");
+        if (apmMifavor != null) {
+            session.hook(apmMifavor, "needFallbackForDoubleLayInner", chain -> {
+                int callingUserId = Binder.getCallingUid() / 100000;
+                if (callingUserId != 999) {
+                    String callingPkg = HookValues.stringArg(chain, 1);
+                    int userId = HookValues.intArg(chain, 2, 0);
+                    if (callingPkg != null && callingPkg.contains(".providers.media") && userId == 999) {
+                        return chain.proceed();
+                    }
+                    return Boolean.FALSE;
+                }
+                return chain.proceed();
+            }, Context.class, String.class, int.class);
+        }
+
+        Class<?> starterMifavor = session.findOptionalClass(
+                "com.android.server.wm.ActivityStarterMifavor");
+        if (starterMifavor != null) {
+            for (Method m : session.findMethods(starterMifavor, "getDoubleAppInfo")) {
+                session.hook(m, chain -> {
+                    Object result = chain.proceed();
+                    sanitizeDoubleAppPackageList(session, starterMifavor, HookValues.arg(chain, 0));
+                    return result;
+                });
+            }
+            session.log("SYSTEM_SERVER_DOUBLE_APP_SANITIZER_INSTALLED");
+        }
+
+        // Also sanitize Settings.Global.doubleapp_package_name once at boot via
+        // ActivityTaskManagerService.onSystemReady(), because ActivityStarterMifavor.getDoubleAppInfo()
+        // is skipped whenever user 999 does not exist — leaving previously polluted system packages
+        // (such as cn.nubia.gamelauncher / android / com.android.intentresolver) stuck in Settings.
+        Class<?> atmsClass = session.findOptionalClass(
+                "com.android.server.wm.ActivityTaskManagerService");
+        if (atmsClass != null) {
+            session.hook(atmsClass, "onSystemReady", chain -> {
+                Object result = chain.proceed();
+                Object atms = chain.getThisObject();
+                Object ctxObj = HookValues.readField(atms, "mContext");
+                if (ctxObj instanceof Context) {
+                    sanitizePersistedDoubleAppSetting(session, (Context) ctxObj);
+                    if (session.config().getBoolean("force_enable_usb_install", false)) {
+                        ensureAdbInstallEnabledSetting(ctxObj);
+                    }
+                }
+                return result;
+            });
+        }
+    }
+
+    private static void sanitizePersistedDoubleAppSetting(HookSession session, Context ctx) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            String raw = Settings.Global.getString(cr, "doubleapp_package_name");
+            if (raw == null || raw.isEmpty()) {
+                return;
+            }
+            PackageManager pm = ctx.getPackageManager();
+            String[] parts = raw.replace(" ", "").replace("[", "").replace("]", "").split(",");
+            List<String> cleaned = new ArrayList<>(parts.length);
+            boolean modified = false;
+            for (String item : parts) {
+                String pkg = item != null ? item.trim() : "";
+                if (pkg.isEmpty()) {
+                    continue;
+                }
+                if (isPollutedSystemDoubleApp(pm, pkg)) {
+                    modified = true;
+                    continue;
+                }
+                cleaned.add(pkg);
+            }
+            if (modified) {
+                Settings.Global.putString(cr, "doubleapp_package_name", cleaned.toString());
+                session.log("SYSTEM_SERVER_DOUBLE_APP_SETTING_HEALED remaining=" + cleaned.size());
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private static void sanitizeDoubleAppPackageList(
+            HookSession session,
+            Class<?> starterMifavor,
+            Object atms
+    ) {
+        try {
+            Field listField = starterMifavor.getDeclaredField("mDoubleAppPackageNames");
+            listField.setAccessible(true);
+            Field lockField = starterMifavor.getDeclaredField("mLockPackageName");
+            lockField.setAccessible(true);
+            Object lock = lockField.get(null);
+
+            Context ctx = null;
+            if (atms != null) {
+                Object ctxObj = HookValues.readField(atms, "mContext");
+                if (ctxObj instanceof Context) {
+                    ctx = (Context) ctxObj;
+                }
+            }
+            PackageManager pm = ctx != null ? ctx.getPackageManager() : null;
+
+            List<String> cleaned = null;
+            boolean modified = false;
+            synchronized (lock != null ? lock : starterMifavor) {
+                Object raw = listField.get(null);
+                if (!(raw instanceof List<?>)) {
+                    return;
+                }
+                List<?> current = (List<?>) raw;
+                if (current.isEmpty()) {
+                    return;
+                }
+                cleaned = new ArrayList<>(current.size());
+                for (Object item : current) {
+                    if (!(item instanceof String)) {
+                        continue;
+                    }
+                    String pkg = ((String) item).trim();
+                    if (pkg.isEmpty()) {
+                        modified = true;
+                        continue;
+                    }
+                    if (isPollutedSystemDoubleApp(pm, pkg)) {
+                        modified = true;
+                        continue;
+                    }
+                    cleaned.add(pkg);
+                }
+                if (modified) {
+                    listField.set(null, cleaned);
+                }
+            }
+
+            if (modified && ctx != null && cleaned != null) {
+                long token = Binder.clearCallingIdentity();
+                try {
+                    ContentResolver cr = ctx.getContentResolver();
+                    Settings.Global.putString(cr, "doubleapp_package_name", cleaned.toString());
+                    session.log("SYSTEM_SERVER_DOUBLE_APP_LIST_CLEANED remaining=" + cleaned.size());
+                } finally {
+                    Binder.restoreCallingIdentity(token);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isPollutedSystemDoubleApp(PackageManager pm, String pkg) {
+        if (DoubleAppAdapter.isProtectedSystemPackage(pkg)) {
+            return true;
+        }
+        if (pm == null) {
+            return false;
+        }
+        try {
+            ApplicationInfo appInfo = pm.getApplicationInfo(pkg, 0);
+            int flags = appInfo.flags;
+            return (flags & (ApplicationInfo.FLAG_SYSTEM
+                    | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void installTelemetryBlocker(HookSession session) {
+        Class<?> zteTrack = session.findOptionalClass(
+                "com.android.server.datacollection.ZteTrackManager");
+        if (zteTrack != null) {
+            for (Method m : session.findMethods(zteTrack, "sendEvent")) {
+                session.hook(m, chain -> null);
+            }
+            for (Method m : session.findMethods(zteTrack, "bindServiceInvoked")) {
+                session.hook(m, chain -> null);
+            }
+            for (Method m : session.findMethods(zteTrack, "sendToService")) {
+                session.hook(m, chain -> null);
+            }
+        }
+
+        Class<?> rmTrack = session.findOptionalClass(
+                "com.android.server.redmagic.trackclient.ZteTrackManager");
+        if (rmTrack != null) {
+            for (Method m : session.findMethods(rmTrack, "sendEvent")) {
+                session.hook(m, chain -> null);
+            }
+            for (Method m : session.findMethods(rmTrack, "bindServiceInvoked")) {
+                session.hook(m, chain -> null);
+            }
+        }
+
+        Class<?> permCheck = session.findOptionalClass(
+                "com.android.server.zte.ZtePermissionCheckService");
+        if (permCheck != null) {
+            for (Method m : session.findMethods(permCheck, "specialPermForAnalytics")) {
+                session.hook(m, chain -> null);
+            }
+        }
+
+        // Block AIManagerService from collecting and pushing user usage habits / screen states
+        // to com.zte.aiengine (which embeds AMap & Baidu location/collection SDKs).
+        Class<?> aiManager = session.findOptionalClass(
+                "com.android.server.am.AIManagerService");
+        if (aiManager != null) {
+            for (Method m : session.findMethods(aiManager, "isAIDataCollectEnabled")) {
+                session.hook(m, chain -> Boolean.FALSE);
+            }
+            for (Method m : session.findMethods(aiManager, "getAIDataCollectEnableStatusDirect")) {
+                session.hook(m, chain -> Integer.valueOf(0));
+            }
+            String[] aiVoidMethods = {
+                    "reportUsageEventInner",
+                    "sendBroadcastToAIEngine",
+                    "sendBroadcastToAIEngineNotifySleepModeState",
+                    "trySendDataUpdateBroadcast",
+                    "startServiceAIEngine",
+                    "updateDataInner"
+            };
+            for (String mName : aiVoidMethods) {
+                for (Method m : session.findMethods(aiManager, mName)) {
+                    session.hook(m, chain -> null);
+                }
+            }
+        }
+        session.log("SYSTEM_SERVER_TELEMETRY_BLOCKED");
+    }
+
+    private static void installForceEnableUsbInstall(HookSession session) {
+        Class<?> antiBrushing = session.findOptionalClass(
+                "com.android.server.pm.AntiBrushingZteHook");
+        if (antiBrushing == null) {
+            return;
+        }
+        for (Method m : session.findMethods(antiBrushing, "isNotAllowAdbInstallFromInstaller")) {
+            session.hook(m, chain -> {
+                ensureAdbInstallEnabledSetting(HookValues.arg(chain, 2));
+                return Boolean.FALSE;
+            });
+        }
+        for (Method m : session.findMethods(antiBrushing, "isNotAllowAdbInstallFromSession")) {
+            session.hook(m, chain -> {
+                ensureAdbInstallEnabledSetting(HookValues.arg(chain, 1));
+                return Boolean.FALSE;
+            });
+        }
+        for (Method m : session.findMethods(antiBrushing, "isAllowAdbInstall")) {
+            session.hook(m, chain -> {
+                ensureAdbInstallEnabledSetting(HookValues.arg(chain, 1));
+                return Boolean.TRUE;
+            });
+        }
+        for (Method m : session.findMethods(antiBrushing, "doCheckAdbInstallAllow")) {
+            session.hook(m, chain -> {
+                ensureAdbInstallEnabledSetting(HookValues.arg(chain, 1));
+                return Boolean.TRUE;
+            });
+        }
+        session.log("SYSTEM_SERVER_FORCE_ENABLE_USB_INSTALL_HOOKED");
+    }
+
+    private static void ensureAdbInstallEnabledSetting(Object ctxObj) {
+        if (!(ctxObj instanceof Context) || !ADB_INSTALL_SETTING_APPLIED.compareAndSet(false, true)) {
+            return;
+        }
+        long token = Binder.clearCallingIdentity();
+        try {
+            ContentResolver cr = ((Context) ctxObj).getContentResolver();
+            if (Settings.System.getInt(cr, "adb_install_enabled", 0) != 1) {
+                Settings.System.putInt(cr, "adb_install_enabled", 1);
+            }
+        } catch (Throwable ignored) {
+            ADB_INSTALL_SETTING_APPLIED.set(false);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     private static boolean isGameOverlayPackage(String pkg) {
@@ -349,11 +655,12 @@ public final class SystemServerAdapter implements HostAdapter {
 
     private static void installCubeServerHooks(
             HookSession session,
-            boolean superResolutionUnlimited
+            boolean superResolutionUnlimited,
+            boolean disableCubeCloudUpdate
     ) {
         String socModel = readSystemProperty("ro.soc.model");
         boolean needSm8750Limit = "SM8750".equals(socModel);
-        if (!superResolutionUnlimited && !needSm8750Limit) {
+        if (!superResolutionUnlimited && !needSm8750Limit && !disableCubeCloudUpdate) {
             return;
         }
 
@@ -362,7 +669,7 @@ public final class SystemServerAdapter implements HostAdapter {
         if (cubeService != null) {
             installCubeHooksWithClassLoader(
                     session, cubeService, cubeService.getClassLoader(),
-                    superResolutionUnlimited, socModel, cubeHooksInstalled);
+                    superResolutionUnlimited, disableCubeCloudUpdate, socModel, cubeHooksInstalled);
             return;
         }
 
@@ -389,7 +696,7 @@ public final class SystemServerAdapter implements HostAdapter {
             }
             installCubeHooksWithClassLoader(
                     session, loadedCubeService, cubeClassLoader,
-                    superResolutionUnlimited, socModel, cubeHooksInstalled);
+                    superResolutionUnlimited, disableCubeCloudUpdate, socModel, cubeHooksInstalled);
             return result;
         }, Class.class);
         session.log("SYSTEM_SERVER_GFRC_CUBE_START_HOOKED");
@@ -400,11 +707,38 @@ public final class SystemServerAdapter implements HostAdapter {
             Class<?> cubeServiceClass,
             ClassLoader cubeClassLoader,
             boolean superResolutionUnlimited,
+            boolean disableCubeCloudUpdate,
             String socModel,
             AtomicBoolean installed
     ) {
         if (!installed.compareAndSet(false, true)) {
             return;
+        }
+        if (disableCubeCloudUpdate) {
+            Class<?> upgradeServiceClass = resolveCubeUpgradeServiceClass(
+                    cubeServiceClass, cubeClassLoader);
+            if (upgradeServiceClass != null) {
+                int hookedCount = 0;
+                for (Method method : upgradeServiceClass.getDeclaredMethods()) {
+                    if (method.getReturnType() != void.class) {
+                        continue;
+                    }
+                    Class<?>[] params = method.getParameterTypes();
+                    // Block onStart (g()), receiver registration (f()), provider query (c()),
+                    // bundle application (e(Bundle)), and file copy (d(Uri, File)) structurally
+                    // so R8 renames across OTAs cannot bypass the blocker.
+                    boolean matchNoArg = params.length == 0;
+                    boolean matchBundle = params.length == 1 && params[0] == Bundle.class;
+                    boolean matchCopy = params.length == 2
+                            && params[0] == Uri.class && params[1] == File.class;
+                    if (matchNoArg || matchBundle || matchCopy) {
+                        session.hook(method, chain -> null);
+                        hookedCount++;
+                    }
+                }
+                session.log("SYSTEM_SERVER_CUBE_CLOUD_UPDATE_BLOCKED class="
+                        + upgradeServiceClass.getName() + " methods=" + hookedCount);
+            }
         }
         if (superResolutionUnlimited) {
             setSystemProperty("vendor.gpp.allgame.enable", "1");
@@ -476,6 +810,29 @@ public final class SystemServerAdapter implements HostAdapter {
                 session.log("SYSTEM_SERVER_GFRC_DATA_CLASS_UNAVAILABLE_AFTER_CUBE_START type="
                         + error.getClass().getSimpleName());
             }
+        }
+    }
+
+    private static Class<?> resolveCubeUpgradeServiceClass(
+            Class<?> cubeServiceClass,
+            ClassLoader cubeClassLoader
+    ) {
+        if (cubeServiceClass != null) {
+            try {
+                for (Field field : cubeServiceClass.getDeclaredFields()) {
+                    Class<?> fieldType = field.getType();
+                    if (!fieldType.isInterface()
+                            && fieldType.getName().startsWith("cn.nubia.server.cube.update.")) {
+                        return fieldType;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName("cn.nubia.server.cube.update.c", false, cubeClassLoader);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

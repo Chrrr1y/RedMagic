@@ -27,6 +27,7 @@ import dev.lackluster.redmagichelper.hook.adapters.SettingsAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.SystemServerAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.SystemUpdateAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.SystemUiAdapter;
+import dev.lackluster.redmagichelper.hook.adapters.TelemetryAdapter;
 import dev.lackluster.redmagichelper.hook.adapters.WeatherAdapter;
 import dev.lackluster.redmagichelper.util.HookLog;
 import io.github.libxposed.api.XposedInterface;
@@ -351,6 +352,12 @@ public final class HookEntry extends XposedModule {
                 return new GameLabAdapter();
             case "com.zte.recommend":
                 return new RecommendAdapter();
+            case "com.zte.analytics":
+            case "com.zte.zteconfigupdate":
+            case "cn.zte.aftersale":
+            case "com.zte.aliveupdate":
+            case "com.zte.mifavor.suggest":
+                return new TelemetryAdapter();
             default:
                 return null;
         }
