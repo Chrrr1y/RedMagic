@@ -44,16 +44,48 @@ public final class SettingsAdapter implements HostAdapter {
         }
 
         if (session.config().getBoolean("disable_system_update", false)) {
-            Class<?> updateController = session.findOptionalClass(
-                    "com.android.settings.system.SystemUpdatePreferenceController",
-                    "com.zte.settings.system.SystemUpdatePreferenceController",
-                    "com.zte.settings.system.MfvSystemUpdatePreferenceController"
-            );
-            if (updateController != null) {
-                session.hook(updateController, "isAvailable", chain -> Boolean.FALSE);
-            }
+            installSystemUpdateBadgeSuppression(session);
         }
         session.log("SETTINGS_CAPABILITY_SCAN_COMPLETE");
+    }
+
+    private static void installSystemUpdateBadgeSuppression(HookSession session) {
+        // Suppress the FOTA update red-dot badge inside Settings and on the launcher icon
+        // while keeping the "System Update" menu entry accessible for version info, local
+        // upgrades, and manual link capture when update_package_address is also enabled.
+        Class<?> deviceUtils = session.findOptionalClass("com.zte.settings.utils.DeviceUtils");
+        if (deviceUtils != null) {
+            session.hook(deviceUtils, "getFotaUpdateBadgeValue",
+                    chain -> Integer.valueOf(0), Context.class);
+            session.hook(deviceUtils, "setFotaUpdateBadgeValue", chain -> {
+                String state = HookValues.stringArg(chain, 1);
+                if ("new_update".equals(state)) {
+                    return HookValues.proceedWithArgument(chain, 1, "cancel_update");
+                }
+                return chain.proceed();
+            }, Context.class, String.class);
+        }
+
+        Class<?> zteReceiver = session.findOptionalClass("com.android.settings.zte.Receiver");
+        if (zteReceiver != null) {
+            session.hook(zteReceiver, "onReceive", chain -> {
+                Object intentObj = HookValues.arg(chain, 1);
+                if (intentObj instanceof Intent) {
+                    Intent intent = (Intent) intentObj;
+                    if ("com.zte.zdm.message.FOTA_UPDATE".equals(intent.getAction())
+                            && "new_update".equals(intent.getStringExtra("state"))) {
+                        Context ctx = (Context) HookValues.arg(chain, 0);
+                        if (deviceUtils != null && ctx != null) {
+                            HookValues.invokeStatic(
+                                    deviceUtils, "setFotaUpdateBadgeValue", ctx, "cancel_update");
+                            HookValues.invokeStatic(deviceUtils, "sendMsg2Launcher", ctx);
+                        }
+                        return null;
+                    }
+                }
+                return chain.proceed();
+            }, Context.class, Intent.class);
+        }
     }
 
     private static void installAdbInstallBypass(
@@ -68,32 +100,63 @@ public final class SettingsAdapter implements HostAdapter {
         }
 
         if (bypassAuth) {
-            // Force the USB installation setting to always be available and visible
+            // Force the USB installation setting to always be available and visible.
+            // EnableAdbInstallPreferenceController extends DeveloperOptionsPreferenceController
+            // (which uses isAvailable(), not getAvailabilityStatus()); hook the latter only if present.
             session.hook(adb, "isAvailable", chain -> Boolean.TRUE);
-            session.hook(adb, "getAvailabilityStatus", chain -> 0);
+            if (!session.findMethods(adb, "getAvailabilityStatus").isEmpty()) {
+                session.hook(adb, "getAvailabilityStatus", chain -> 0);
+            }
+        }
+
+        // Prevent stock updateEnableAdbInstallOptions() from resetting adb_install_enabled=0
+        // and disabling the switch whenever ADB debugging (adb_enabled) is off.
+        if (!session.findMethods(adb, "updateEnableAdbInstallOptions").isEmpty()) {
+            session.hook(adb, "updateEnableAdbInstallOptions", chain -> {
+                Object controller = chain.getThisObject();
+                Object switchPref = HookValues.readField(controller, "mEnableAdbInstall");
+                if (switchPref == null) {
+                    return null;
+                }
+                Context context = (Context) HookValues.readField(controller, "mContext");
+                if (context == null) {
+                    context = (Context) HookValues.invokeNoArg(switchPref, "getContext");
+                }
+                boolean adbInstallEnabled = forceEnable;
+                if (context != null) {
+                    try {
+                        if (forceEnable) {
+                            if (android.provider.Settings.System.getInt(
+                                    context.getContentResolver(), "adb_install_enabled", 0) != 1) {
+                                android.provider.Settings.System.putInt(
+                                        context.getContentResolver(), "adb_install_enabled", 1);
+                            }
+                            adbInstallEnabled = true;
+                        } else {
+                            adbInstallEnabled = android.provider.Settings.System.getInt(
+                                    context.getContentResolver(), "adb_install_enabled", 0) != 0;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                try {
+                    Method setCheckedMethod = switchPref.getClass().getMethod("setChecked", boolean.class);
+                    setCheckedMethod.invoke(switchPref, adbInstallEnabled);
+                } catch (Throwable ignored) {}
+                try {
+                    Method setEnabledMethod = switchPref.getClass().getMethod("setEnabled", boolean.class);
+                    boolean enabledState = bypassAuth || forceEnable || (context != null
+                            && android.provider.Settings.Global.getInt(
+                            context.getContentResolver(), "adb_enabled", 0) != 0);
+                    setEnabledMethod.invoke(switchPref, enabledState);
+                } catch (Throwable ignored) {}
+                return null;
+            });
         }
 
         // Intercept preference switch clicks and state updates
         Class<?> prefClass = session.findClass("androidx.preference.Preference");
         if (prefClass != null) {
             session.hook(adb, "updateState", chain -> {
-                if (forceEnable) {
-                    Object controller = chain.getThisObject();
-                    Object pref = HookValues.arg(chain, 0);
-                    Context context = (Context) HookValues.readField(controller, "mContext");
-                    if (context == null && pref != null) {
-                        context = (Context) HookValues.invokeNoArg(pref, "getContext");
-                    }
-                    if (context != null) {
-                        try {
-                            if (android.provider.Settings.System.getInt(
-                                    context.getContentResolver(), "adb_install_enabled", 0) != 1) {
-                                android.provider.Settings.System.putInt(
-                                        context.getContentResolver(), "adb_install_enabled", 1);
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                }
                 chain.proceed();
                 List<Object> args = chain.getArgs();
                 if (args != null && !args.isEmpty()) {
