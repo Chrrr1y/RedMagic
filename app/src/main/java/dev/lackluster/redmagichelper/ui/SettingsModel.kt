@@ -340,9 +340,9 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             "neostore_download_enabled"
         ),
         SettingItem.Toggle(
-            "应用中心自动签到",
+            "应用中心与游戏中心自动签到",
             "neostore_auto_sign",
-            "打开应用中心后自动查询并完成每日签到，每日一次并同步刷新积分状态"
+            "打开应用中心或游戏中心后自动查询并完成每日签到，每日一次并同步刷新积分与奖励状态"
         ),
         SettingItem.Toggle(
             "隐藏应用中心“我的”更多推荐",
@@ -412,6 +412,11 @@ internal val categorySettings: Map<SettingCategory, List<SettingItem>> = mapOf(
             "系统更新链接自动复制",
             "update_package_address",
             "检测到系统 OTA 更新时自动抓取升级包直链并复制到剪贴板"
+        ),
+        SettingItem.Toggle(
+            "系统更新本地升级入口",
+            "system_update_local_upgrade",
+            "在系统更新右上角菜单下方增加“本地更新”选项，支持选择本地 ZIP 升级包进行 A/B 升级"
         ),
         SettingItem.Toggle(
             "隐藏安装器商店提示",

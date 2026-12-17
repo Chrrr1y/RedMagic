@@ -3313,12 +3313,13 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
 
     // 应用商店与游戏中心
     "neostore_skip_splash",
-    "neostore_download_enabled",
-    "neostore_download_count",
-    "neostore_auto_sign",
     "neostore_hide_mine_recommend",
     "neostore_hide_search_hint",
     "neostore_hide_search_discover" -> listOf("cn.nubia.neostore")
+
+    "neostore_auto_sign",
+    "neostore_download_enabled",
+    "neostore_download_count" -> listOf("cn.nubia.neostore", "cn.nubia.neogamecenter")
 
     "neogamecenter_skip_splash",
     "neogame_local_svip" -> listOf("cn.nubia.neogamecenter")
@@ -3327,15 +3328,22 @@ private fun getPackagesForSettingKey(key: String): List<String> = when (key) {
     "cancel_trial_login",
     "beautify_skip_splash_ads" -> listOf("com.zte.beautify")
 
-    "allow_thirdparty_launcher",
+    "allow_thirdparty_launcher" -> listOf(
+        "com.zte.mifavor.launcher",
+        "com.android.permissioncontroller"
+    )
     "system_desktop_recent_task_display_memory",
     "system_time_component_desktop_show_seconds",
-    "system_time_component_desktop_show_period",
     "desktop_app_icon_customize_switch" -> listOf("com.zte.mifavor.launcher")
+    "system_time_component_desktop_show_period" -> listOf(
+        "com.zte.mifavor.launcher",
+        "com.zte.mifavor.weather"
+    )
 
     // 安装与系统设置
-    "disable_system_update",
-    "update_package_address" -> listOf("com.zte.zdm")
+    "disable_system_update" -> listOf("com.zte.zdm", "com.android.settings")
+    "update_package_address",
+    "system_update_local_upgrade" -> listOf("com.zte.zdm")
 
     "hide_store_install_prompt",
     "skip_pkg_scan",

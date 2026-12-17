@@ -22,6 +22,7 @@ import java.util.Map;
 
 import dev.lackluster.redmagichelper.hook.HostAdapter;
 import dev.lackluster.redmagichelper.hook.HookSession;
+import dev.lackluster.redmagichelper.util.HookLog;
 
 /** NeoStore & NeoGameCenter download, splash, and account adaptation. */
 public final class NeoStoreAdapter implements HostAdapter {
@@ -39,10 +40,11 @@ public final class NeoStoreAdapter implements HostAdapter {
             installSplashBypass(session);
         }
 
+        if (session.config().neostoreAutoSign()) {
+            installAutoSign(session, gameCenter);
+        }
+
         if (!gameCenter) {
-            if (session.config().neostoreAutoSign()) {
-                installAutoSign(session);
-            }
             if (session.config().neostoreHideMineRecommend()) {
                 installHideMineRecommend(session);
             }
@@ -69,18 +71,23 @@ public final class NeoStoreAdapter implements HostAdapter {
 
         final Handler main = new Handler(Looper.getMainLooper());
         volatile String signedKey;
+        volatile String attemptDay;
         volatile boolean signInFlight;
+        volatile boolean pendingTaskSign;
+        volatile Runnable taskSignFallback;
         volatile long lastStatusReqMs;
         volatile long lastSignStatusSeenMs;
         volatile int attempts;
+        volatile int statusErrorRetries;
         volatile Context appContext;
     }
 
     /**
-     * EventBus-driven, once-per-day, version-adaptive auto-sign using NeoStore's own
+     * EventBus-driven, once-per-day, version-adaptive auto-sign for both NeoStore
+     * (cn.nubia.neostore) and NeoGameCenter (cn.nubia.neogamecenter) using their own
      * BonusPoint endpoints and the "request_sign" tag so UserCenterFragment updates its UI.
      */
-    private static void installAutoSign(HookSession session) {
+    private static void installAutoSign(HookSession session, boolean gameCenter) {
         final AutoSignState state = new AutoSignState();
 
         Class<?> eventBus = session.findOptionalClass("org.simple.eventbus.EventBus");
@@ -95,80 +102,154 @@ public final class NeoStoreAdapter implements HostAdapter {
                 String tag = (String) tagObj;
                 if ("request_get_user_sign".equals(tag)
                         && event != null && !(event instanceof Throwable)) {
+                    resetAttemptsIfNewDay(state);
                     state.lastSignStatusSeenMs = System.currentTimeMillis();
+                    state.statusErrorRetries = 0;
                     Integer flag = invokeUniqueNoArgInt(event);
                     if (flag != null) {
                         if (flag == 1) {
+                            cancelTaskSignFallback(state);
                             state.signInFlight = false;
-                            markSignedToday(session, state);
-                            session.log("NEOSTORE_AUTO_SIGN_ALREADY_DONE");
+                            markSignedToday(session, state, gameCenter);
+                            HookLog.info(session.packageName(), "NEOSTORE_AUTO_SIGN_ALREADY_DONE");
                         } else if (flag == 0
-                                && !isSignedToday(session, state)
                                 && !state.signInFlight
                                 && state.attempts < AutoSignState.MAX_ATTEMPTS
-                                && isNeoStoreLoggedIn(session)) {
+                                && isNeoStoreLoggedIn(session, gameCenter)) {
+                            // Server explicitly says not signed today; clear any stale local mark.
+                            clearSignedMark(session, state);
                             state.signInFlight = true;
                             state.attempts++;
-                            state.main.post(() -> invokeRecordSign(session, "request_sign"));
+                            HookLog.info(session.packageName(),
+                                    "NEOSTORE_AUTO_SIGN_TRIGGER attempt=" + state.attempts);
+                            if (gameCenter) {
+                                // NeoGameCenter's recordUserScore takes today's s0.b reward task
+                                // from request_get_sign_task so extra voucher rewards are granted.
+                                state.pendingTaskSign = true;
+                                Runnable fallback = () -> {
+                                    if (state.pendingTaskSign) {
+                                        state.pendingTaskSign = false;
+                                        state.taskSignFallback = null;
+                                        invokeRecordSign(session, true, "request_sign", null);
+                                    }
+                                };
+                                state.taskSignFallback = fallback;
+                                state.main.postDelayed(fallback, 2_500L);
+                                state.main.post(() -> {
+                                    if (!invokeGetSignTask(session, true)) {
+                                        cancelTaskSignFallback(state);
+                                        invokeRecordSign(session, true, "request_sign", null);
+                                    }
+                                });
+                            } else {
+                                state.main.post(
+                                        () -> invokeRecordSign(session, false, "request_sign", null));
+                            }
                         }
                     }
+                } else if (gameCenter && "request_get_sign_task".equals(tag)
+                        && state.pendingTaskSign) {
+                    cancelTaskSignFallback(state);
+                    final Object dayTask = (event != null && !(event instanceof Throwable))
+                            ? extractGameCenterTodayTask(event)
+                            : null;
+                    state.main.post(() -> invokeRecordSign(session, true, "request_sign", dayTask));
                 } else if ("request_sign".equals(tag) || "request_record_sign".equals(tag)) {
+                    resetAttemptsIfNewDay(state);
+                    cancelTaskSignFallback(state);
                     state.signInFlight = false;
+                    boolean completed = false;
                     if (event != null && !(event instanceof Throwable)) {
                         Integer status = invokeUniqueNoArgInt(event);
                         if (status != null && (status == 0 || status == -1)) {
-                            markSignedToday(session, state);
+                            completed = true;
+                            markSignedToday(session, state, gameCenter);
                             if (status == 0) {
                                 state.main.postDelayed(
-                                        () -> invokeGetUserScore(session), 800L);
+                                        () -> invokeGetSignStatus(session, gameCenter), 500L);
+                                state.main.postDelayed(
+                                        () -> invokeGetUserScore(session, gameCenter), 800L);
                             }
-                            session.log("NEOSTORE_AUTO_SIGN_COMPLETED status=" + status);
+                            HookLog.info(session.packageName(),
+                                    "NEOSTORE_AUTO_SIGN_COMPLETED status=" + status);
                         }
-                    } else if (!isSignedToday(session, state)
+                    }
+                    if (!completed && !isSignedToday(session, state, gameCenter)
                             && state.attempts < AutoSignState.MAX_ATTEMPTS) {
                         long delay = state.attempts <= 1 ? 5_000L : 15_000L;
                         state.main.postDelayed(
-                                () -> requestSignStatusIfNeeded(session, state, true), delay);
+                                () -> requestSignStatusIfNeeded(session, state, gameCenter, true),
+                                delay);
                     }
                 } else if ("request_check_login".equals(tag)
                         && event != null && !(event instanceof Throwable)) {
-                    // AccountMgr.y(z1) posts request_check_login BEFORE assigning the logged-in
-                    // user and firing w2.f(). Wait briefly, then query only if no sign-status
-                    // response arrived from NeoStore's own login bootstrap.
+                    // AccountMgr.y(...) posts request_check_login BEFORE assigning the logged-in
+                    // user and firing w2/s2.f(). Wait briefly, then query only if no sign-status
+                    // response arrived from the host's own login bootstrap.
+                    resetAttemptsIfNewDay(state);
                     final long loginTs = System.currentTimeMillis();
                     state.main.postDelayed(() -> {
                         if (state.lastSignStatusSeenMs < loginTs) {
-                            requestSignStatusIfNeeded(session, state, false);
+                            requestSignStatusIfNeeded(session, state, gameCenter, false);
                         }
                     }, 1500L);
                 } else if ("request_check_logout".equals(tag)) {
+                    cancelTaskSignFallback(state);
                     state.signedKey = null;
                     state.signInFlight = false;
                     state.attempts = 0;
+                    state.statusErrorRetries = 0;
                     state.lastStatusReqMs = 0L;
                 }
                 return result;
             }, Object.class, String.class);
         } else {
             // Legacy fallback if EventBus class is ever relocated.
-            Class<?> callback = session.findOptionalClass("cn.nubia.neostore.model.w2$d");
+            Class<?> callback = session.findOptionalClass(
+                    gameCenter ? "n0.s2$d" : "cn.nubia.neostore.model.w2$d");
             if (callback != null) {
-                session.hook(callback, "onSuccess", chain -> {
+                session.hookAny(callback, new String[]{"onSuccess", "b"}, chain -> {
                     Object result = chain.proceed();
                     Object response = HookValues.arg(chain, 0);
                     Integer flag = invokeUniqueNoArgInt(response);
                     if (flag != null && flag == 0
-                            && !isSignedToday(session, state)
                             && !state.signInFlight
                             && state.attempts < AutoSignState.MAX_ATTEMPTS) {
+                        clearSignedMark(session, state);
                         state.signInFlight = true;
                         state.attempts++;
-                        state.main.post(() -> invokeRecordSign(session, "request_sign"));
+                        state.main.post(
+                                () -> invokeRecordSign(session, gameCenter, "request_sign", null));
                     } else if (flag != null && flag == 1) {
-                        markSignedToday(session, state);
+                        markSignedToday(session, state, gameCenter);
                     }
                     return result;
                 }, Object.class, String.class);
+            }
+        }
+
+        // w2$d.onError / s2$d.a is empty in OEM builds so a transient network failure during
+        // cold-start getUserSign never emits an EventBus message. Retry on error.
+        Class<?> signCallback = session.findOptionalClass(
+                gameCenter ? "n0.s2$d" : "cn.nubia.neostore.model.w2$d");
+        if (signCallback != null) {
+            Class<?> appException = session.findOptionalClass(
+                    "cn.nubia.neostore.utils.AppException");
+            if (appException != null) {
+                String[] errorNames = gameCenter ? new String[]{"a", "onError"}
+                        : new String[]{"onError", "a"};
+                session.hookAny(signCallback, errorNames, chain -> {
+                    Object result = chain.proceed();
+                    if (!isSignedToday(session, state, gameCenter)
+                            && !state.signInFlight
+                            && state.statusErrorRetries < 2) {
+                        state.statusErrorRetries++;
+                        state.main.postDelayed(
+                                () -> requestSignStatusIfNeeded(session, state, gameCenter, true),
+                                3_000L);
+                    }
+                    return result;
+                }, appException, String.class);
             }
         }
 
@@ -180,26 +261,156 @@ public final class NeoStoreAdapter implements HostAdapter {
                 Object owner = chain.getThisObject();
                 if (homeType.isInstance(owner) && owner instanceof Activity) {
                     state.appContext = ((Activity) owner).getApplicationContext();
-                    if (!isSignedToday(session, state)) {
-                        state.main.postDelayed(
-                                () -> requestSignStatusIfNeeded(session, state, false), 800L);
+                    resetAttemptsIfNewDay(state);
+                    if (!isSignedToday(session, state, gameCenter)) {
+                        final long resumeTs = System.currentTimeMillis();
+                        state.main.postDelayed(() -> {
+                            requestSignStatusIfNeeded(session, state, gameCenter, false);
+                            // If auto-login has not finished at +800ms, follow up once more.
+                            if (!isNeoStoreLoggedIn(session, gameCenter)
+                                    && state.lastSignStatusSeenMs < resumeTs) {
+                                state.main.postDelayed(
+                                        () -> requestSignStatusIfNeeded(
+                                                session, state, gameCenter, false),
+                                        2_500L);
+                            }
+                        }, 800L);
                     }
                 }
                 return result;
             });
         }
-        session.log("NEOSTORE_AUTO_SIGN_HOOKED");
+
+        Class<?> userCenter = session.findOptionalClass(
+                "cn.nubia.neostore.ui.usercenter.UserCenterFragment");
+        if (userCenter != null) {
+            HookSession.HookCallback checkOnMineVisible = chain -> {
+                Object result = chain.proceed();
+                Object owner = chain.getThisObject();
+                resetAttemptsIfNewDay(state);
+                if (!isSignedToday(session, state, gameCenter)) {
+                    state.main.postDelayed(
+                            () -> requestSignStatusIfNeeded(session, state, gameCenter, false),
+                            400L);
+                } else if (isSignButtonStillUnsigned(owner, session.packageName())
+                        && isNeoStoreLoggedIn(session, gameCenter)) {
+                    state.main.postDelayed(
+                            () -> invokeGetSignStatus(session, gameCenter), 200L);
+                }
+                return result;
+            };
+            session.hook(userCenter, "onResume", checkOnMineVisible);
+            if (!session.findMethods(userCenter, "C0").isEmpty()) {
+                session.hook(userCenter, "C0", checkOnMineVisible);
+            }
+        }
+
+        if (!gameCenter) {
+            // HomeActivity.A0() passes key_has_sign=false into DailySignFragment.C0(), which can
+            // flash or remain stuck on "签到" if w2.f() completes before DailySignFragment registers
+            // its EventBus subscriber. Force key_has_sign=true when already signed today.
+            Class<?> dailySign = session.findOptionalClass(
+                    "cn.nubia.neostore.ui.usercenter.DailySignFragment");
+            Class<?> fragmentManager = session.findOptionalClass(
+                    "androidx.fragment.app.FragmentManager");
+            if (dailySign != null && fragmentManager != null
+                    && !session.findMethods(dailySign, "C0",
+                            fragmentManager, boolean.class).isEmpty()) {
+                session.hook(dailySign, "C0", chain -> {
+                    if (isSignedToday(session, state, false)) {
+                        return HookValues.proceedWithArgument(chain, 1, Boolean.TRUE);
+                    }
+                    return chain.proceed();
+                }, fragmentManager, boolean.class);
+            }
+        }
+
+        Class<?> signActivity = session.findOptionalClass(
+                "cn.nubia.neostore.ui.usercenter.SignActivity");
+        if (signActivity != null) {
+            session.hook(signActivity, "onCreate", chain -> {
+                Object result = chain.proceed();
+                resetAttemptsIfNewDay(state);
+                if (!isSignedToday(session, state, gameCenter)) {
+                    state.main.postDelayed(
+                            () -> requestSignStatusIfNeeded(session, state, gameCenter, false),
+                            600L);
+                }
+                return result;
+            }, Bundle.class);
+        }
+
+        session.log("NEOSTORE_AUTO_SIGN_HOOKED package=" + session.packageName());
+    }
+
+    private static void cancelTaskSignFallback(AutoSignState state) {
+        state.pendingTaskSign = false;
+        Runnable r = state.taskSignFallback;
+        if (r != null) {
+            state.main.removeCallbacks(r);
+            state.taskSignFallback = null;
+        }
+    }
+
+    private static Object extractGameCenterTodayTask(Object signTaskEvent) {
+        try {
+            Integer dayIdx = invokeUniqueNoArgInt(signTaskEvent);
+            Object listObj = HookValues.invokeNoArg(signTaskEvent, "b");
+            if (dayIdx != null && listObj instanceof List<?>) {
+                List<?> tasks = (List<?>) listObj;
+                if (dayIdx >= 0 && dayIdx < tasks.size()) {
+                    return tasks.get(dayIdx);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isSignButtonStillUnsigned(Object fragment, String packageName) {
+        if (fragment == null) {
+            return false;
+        }
+        try {
+            Object viewObj = HookValues.invokeNoArg(fragment, "getView");
+            if (viewObj instanceof View) {
+                View signBtn = HookValues.findView((View) viewObj, packageName, "user_center_sign");
+                if (signBtn instanceof TextView) {
+                    CharSequence text = ((TextView) signBtn).getText();
+                    if (text != null) {
+                        String s = text.toString().trim();
+                        return "签到".equals(s) || "Sign".equalsIgnoreCase(s);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void resetAttemptsIfNewDay(AutoSignState state) {
+        String today = currentDay();
+        if (!today.equals(state.attemptDay)) {
+            state.attemptDay = today;
+            state.attempts = 0;
+            state.statusErrorRetries = 0;
+            state.signInFlight = false;
+            cancelTaskSignFallback(state);
+        }
     }
 
     private static void requestSignStatusIfNeeded(
             HookSession session,
             AutoSignState state,
+            boolean gameCenter,
             boolean ignoreCooldown
     ) {
+        resetAttemptsIfNewDay(state);
         if (state.signInFlight || state.attempts >= AutoSignState.MAX_ATTEMPTS) {
             return;
         }
-        if (isSignedToday(session, state) || !isNeoStoreLoggedIn(session)) {
+        if (isSignedToday(session, state, gameCenter)
+                || !isNeoStoreLoggedIn(session, gameCenter)) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -207,21 +418,59 @@ public final class NeoStoreAdapter implements HostAdapter {
             return;
         }
         state.lastStatusReqMs = now;
-        invokeGetSignStatus(session);
+        invokeGetSignStatus(session, gameCenter);
     }
 
-    private static String todayUserKey(HookSession session) {
-        String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
-        int userId = getNeoStoreUserId(session);
-        return day + ":" + userId;
+    private static String currentDay() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
     }
 
-    private static boolean isSignedToday(HookSession session, AutoSignState state) {
-        String key = todayUserKey(session);
+    private static String todayUserKey(HookSession session, boolean gameCenter) {
+        int userId = getNeoStoreUserId(session, gameCenter);
+        if (userId <= 0) {
+            return null;
+        }
+        return currentDay() + ":" + userId;
+    }
+
+    private static Context resolveAppContext(HookSession session, AutoSignState state) {
+        Context ctx = state.appContext;
+        if (ctx != null) {
+            return ctx;
+        }
+        Class<?> appContextClass = session.findOptionalClass("cn.nubia.neostore.AppContext");
+        if (appContextClass != null) {
+            Object val = HookValues.invokeStatic(appContextClass, "getContext");
+            if (val instanceof Context) {
+                state.appContext = ((Context) val).getApplicationContext();
+                return state.appContext;
+            }
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                state.appContext = ((Context) app).getApplicationContext();
+                return state.appContext;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isSignedToday(
+            HookSession session,
+            AutoSignState state,
+            boolean gameCenter
+    ) {
+        String key = todayUserKey(session, gameCenter);
+        if (key == null) {
+            return false;
+        }
         if (key.equals(state.signedKey)) {
             return true;
         }
-        Context ctx = state.appContext;
+        Context ctx = resolveAppContext(session, state);
         if (ctx != null) {
             try {
                 SharedPreferences sp = ctx.getSharedPreferences(
@@ -236,10 +485,17 @@ public final class NeoStoreAdapter implements HostAdapter {
         return false;
     }
 
-    private static void markSignedToday(HookSession session, AutoSignState state) {
-        String key = todayUserKey(session);
+    private static void markSignedToday(
+            HookSession session,
+            AutoSignState state,
+            boolean gameCenter
+    ) {
+        String key = todayUserKey(session, gameCenter);
+        if (key == null) {
+            return;
+        }
         state.signedKey = key;
-        Context ctx = state.appContext;
+        Context ctx = resolveAppContext(session, state);
         if (ctx != null) {
             try {
                 ctx.getSharedPreferences(AutoSignState.PREFS, Context.MODE_PRIVATE)
@@ -251,14 +507,31 @@ public final class NeoStoreAdapter implements HostAdapter {
         }
     }
 
-    private static Object resolveAccountMgr(HookSession session) {
-        Class<?> accountClass = session.findOptionalClass("cn.nubia.neostore.model.b");
+    private static void clearSignedMark(HookSession session, AutoSignState state) {
+        state.signedKey = null;
+        Context ctx = resolveAppContext(session, state);
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(AutoSignState.PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .remove(AutoSignState.KEY_SIGNED)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Object resolveAccountMgr(HookSession session, boolean gameCenter) {
+        Class<?> accountClass = gameCenter
+                ? session.findOptionalClass("n0.b", "cn.nubia.neostore.model.b")
+                : session.findOptionalClass("cn.nubia.neostore.model.b");
         if (accountClass == null) {
             return null;
         }
         try {
+            String[] factoryNames = gameCenter ? new String[]{"m", "l"} : new String[]{"l"};
             Method factory = session.findStructuralMethod(
-                    accountClass, new String[]{"l"}, accountClass, Boolean.TRUE);
+                    accountClass, factoryNames, accountClass, Boolean.TRUE);
             if (factory != null) {
                 factory.setAccessible(true);
                 return factory.invoke(null);
@@ -268,14 +541,15 @@ public final class NeoStoreAdapter implements HostAdapter {
         return null;
     }
 
-    private static boolean isNeoStoreLoggedIn(HookSession session) {
-        Object mgr = resolveAccountMgr(session);
+    private static boolean isNeoStoreLoggedIn(HookSession session, boolean gameCenter) {
+        Object mgr = resolveAccountMgr(session, gameCenter);
         if (mgr == null) {
             return false;
         }
         try {
+            String[] names = gameCenter ? new String[]{"p", "o"} : new String[]{"o"};
             Method loggedIn = session.findStructuralMethod(
-                    mgr.getClass(), new String[]{"o"}, boolean.class, Boolean.FALSE);
+                    mgr.getClass(), names, boolean.class, Boolean.FALSE);
             if (loggedIn != null) {
                 loggedIn.setAccessible(true);
                 return Boolean.TRUE.equals(loggedIn.invoke(mgr));
@@ -285,26 +559,32 @@ public final class NeoStoreAdapter implements HostAdapter {
         return false;
     }
 
-    private static String getNeoStoreTokenId(HookSession session) {
-        Object mgr = resolveAccountMgr(session);
+    private static String getNeoStoreTokenId(HookSession session, boolean gameCenter) {
+        Object mgr = resolveAccountMgr(session, gameCenter);
         if (mgr == null) {
             return null;
         }
-        Object token = HookValues.invokeNoArg(mgr, "p");
+        Object token = gameCenter
+                ? HookValues.invokeNoArg(mgr, "q", "p")
+                : HookValues.invokeNoArg(mgr, "p");
         return token instanceof String ? (String) token : null;
     }
 
-    private static int getNeoStoreUserId(HookSession session) {
-        Object mgr = resolveAccountMgr(session);
+    private static int getNeoStoreUserId(HookSession session, boolean gameCenter) {
+        Object mgr = resolveAccountMgr(session, gameCenter);
         if (mgr == null) {
             return 0;
         }
-        Integer uid = HookValues.invokeInt(mgr, "q");
+        Integer uid = gameCenter
+                ? HookValues.invokeInt(mgr, "r", "q")
+                : HookValues.invokeInt(mgr, "q");
         return uid != null && uid > 0 ? uid : 0;
     }
 
-    private static Object resolveSignModelSingleton(HookSession session) {
-        Class<?> model = session.findOptionalClass("cn.nubia.neostore.model.w2");
+    private static Object resolveSignModelSingleton(HookSession session, boolean gameCenter) {
+        Class<?> model = gameCenter
+                ? session.findOptionalClass("n0.s2", "cn.nubia.neostore.model.w2")
+                : session.findOptionalClass("cn.nubia.neostore.model.w2");
         if (model == null) {
             return null;
         }
@@ -338,79 +618,137 @@ public final class NeoStoreAdapter implements HostAdapter {
         return null;
     }
 
-    private static Method resolveRecordSignMethod(HookSession session, Class<?> modelClass) {
+    private static Class<?> unwrapSignModelClass(Object instance) {
+        Class<?> modelClass = instance.getClass();
+        Class<?> sup = modelClass.getSuperclass();
+        if (sup != null && sup != Object.class && sup != Enum.class) {
+            return sup;
+        }
+        return modelClass;
+    }
+
+    private static Method resolveRecordSignMethod(
+            HookSession session,
+            Class<?> modelClass,
+            boolean gameCenter
+    ) {
         if (modelClass == null) {
             return null;
+        }
+        if (gameCenter) {
+            Class<?> taskType = session.findOptionalClass("s0.b");
+            if (taskType != null) {
+                Method m = session.findStructuralMethod(
+                        modelClass, new String[]{"g", "k"}, void.class, Boolean.FALSE,
+                        String.class, taskType);
+                if (m != null) {
+                    return m;
+                }
+            }
+            for (Method m : modelClass.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isSynthetic()
+                        && !m.isBridge()
+                        && m.getReturnType() == void.class
+                        && m.getParameterCount() == 2
+                        && m.getParameterTypes()[0] == String.class) {
+                    return m;
+                }
+            }
         }
         return session.findStructuralMethod(
                 modelClass, new String[]{"g", "k"}, void.class, Boolean.FALSE, String.class);
     }
 
-    private static void invokeGetSignStatus(HookSession session) {
+    private static void invokeGetSignStatus(HookSession session, boolean gameCenter) {
         try {
-            Object instance = resolveSignModelSingleton(session);
+            Object instance = resolveSignModelSingleton(session, gameCenter);
             if (instance == null) {
-                session.missing("singleton=cn.nubia.neostore.model.w2");
+                session.missing(gameCenter
+                        ? "singleton=n0.s2" : "singleton=cn.nubia.neostore.model.w2");
                 return;
             }
-            Class<?> modelClass = instance.getClass();
-            if (modelClass.isAnonymousClass() || modelClass.getSuperclass() != Object.class) {
-                Class<?> sup = modelClass.getSuperclass();
-                if (sup != null && sup != Object.class && sup != Enum.class) {
-                    modelClass = sup;
-                }
-            }
-            Method recordSign = resolveRecordSignMethod(session, modelClass);
-            // Version mapping: recordSign "g" -> status "f" (v4.9.7), recordSign "k" -> status "j" (older).
+            Class<?> modelClass = unwrapSignModelClass(instance);
+            Method recordSign = resolveRecordSignMethod(session, modelClass, gameCenter);
+            // Version mapping: recordSign "g" -> status "f", recordSign "k" -> status "j" (older).
             String[] candidates = (recordSign != null && "k".equals(recordSign.getName()))
                     ? new String[]{"j", "f"}
                     : new String[]{"f", "j"};
             Method getStatus = HookValues.findNoArgMethod(modelClass, candidates);
             if (getStatus == null) {
-                session.missing("method=cn.nubia.neostore.model.w2#f|j()");
+                session.missing("method=" + modelClass.getName() + "#f|j()");
                 return;
             }
             getStatus.invoke(instance);
-            session.log("NEOSTORE_AUTO_SIGN_STATUS_REQUESTED method=" + getStatus.getName());
+            HookLog.info(session.packageName(),
+                    "NEOSTORE_AUTO_SIGN_STATUS_REQUESTED method=" + getStatus.getName());
         } catch (Throwable error) {
             session.log("NEOSTORE_AUTO_SIGN_STATUS_FAILED "
                     + error.getClass().getSimpleName());
         }
     }
 
-    private static void invokeRecordSign(HookSession session, String eventTag) {
+    private static boolean invokeGetSignTask(HookSession session, boolean gameCenter) {
         try {
-            Object instance = resolveSignModelSingleton(session);
+            Object instance = resolveSignModelSingleton(session, gameCenter);
+            if (instance == null) {
+                return false;
+            }
+            Class<?> modelClass = unwrapSignModelClass(instance);
+            Method getTask = HookValues.findNoArgMethod(modelClass, "c");
+            if (getTask != null && getTask.getReturnType() == void.class) {
+                getTask.invoke(instance);
+                HookLog.info(session.packageName(),
+                        "NEOSTORE_AUTO_SIGN_TASK_REQUESTED method=" + getTask.getName());
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void invokeRecordSign(
+            HookSession session,
+            boolean gameCenter,
+            String eventTag,
+            Object dayTask
+    ) {
+        try {
+            Object instance = resolveSignModelSingleton(session, gameCenter);
             if (instance != null) {
-                Class<?> modelClass = instance.getClass();
-                if (modelClass.getSuperclass() != null
-                        && modelClass.getSuperclass() != Object.class
-                        && modelClass.getSuperclass() != Enum.class) {
-                    modelClass = modelClass.getSuperclass();
-                }
-                Method sign = resolveRecordSignMethod(session, modelClass);
+                Class<?> modelClass = unwrapSignModelClass(instance);
+                Method sign = resolveRecordSignMethod(session, modelClass, gameCenter);
                 if (sign != null) {
                     sign.setAccessible(true);
-                    sign.invoke(instance, eventTag);
-                    session.log("NEOSTORE_AUTO_SIGN_REQUESTED method=" + sign.getName());
+                    if (sign.getParameterCount() == 2) {
+                        sign.invoke(instance, eventTag, dayTask);
+                    } else {
+                        sign.invoke(instance, eventTag);
+                    }
+                    HookLog.info(session.packageName(),
+                            "NEOSTORE_AUTO_SIGN_REQUESTED method=" + sign.getName()
+                                    + " withTask=" + (dayTask != null));
                     return;
                 }
             }
 
-            // Universal fallback via unobfuscated BusinessRequestorImp:
+            // Universal fallback via unobfuscated BusinessRequestorImp (NeoStore):
             // unique 5-arg method (String token, int actionValue, String softId, String tag, Callback cb)
-            if (invokeRecordSignViaRequestor(session, eventTag)) {
-                session.log("NEOSTORE_AUTO_SIGN_REQUESTED via=BusinessRequestorImp");
+            if (!gameCenter && invokeRecordSignViaRequestor(session, eventTag)) {
+                HookLog.info(session.packageName(),
+                        "NEOSTORE_AUTO_SIGN_REQUESTED via=BusinessRequestorImp");
                 return;
             }
-            session.missing("method=cn.nubia.neostore.model.w2#g|k(String)");
+            session.missing(gameCenter
+                    ? "method=n0.s2#g(String,s0.b)"
+                    : "method=cn.nubia.neostore.model.w2#g|k(String)");
         } catch (Throwable error) {
             session.log("NEOSTORE_AUTO_SIGN_FAILED " + error.getClass().getSimpleName());
         }
     }
 
     private static boolean invokeRecordSignViaRequestor(HookSession session, String eventTag) {
-        String token = getNeoStoreTokenId(session);
+        String token = getNeoStoreTokenId(session, false);
         if (token == null || token.isEmpty()) {
             return false;
         }
@@ -455,19 +793,14 @@ public final class NeoStoreAdapter implements HostAdapter {
         return false;
     }
 
-    private static void invokeGetUserScore(HookSession session) {
+    private static void invokeGetUserScore(HookSession session, boolean gameCenter) {
         try {
-            Object instance = resolveSignModelSingleton(session);
+            Object instance = resolveSignModelSingleton(session, gameCenter);
             if (instance == null) {
                 return;
             }
-            Class<?> modelClass = instance.getClass();
-            if (modelClass.getSuperclass() != null
-                    && modelClass.getSuperclass() != Object.class
-                    && modelClass.getSuperclass() != Enum.class) {
-                modelClass = modelClass.getSuperclass();
-            }
-            Method recordSign = resolveRecordSignMethod(session, modelClass);
+            Class<?> modelClass = unwrapSignModelClass(instance);
+            Method recordSign = resolveRecordSignMethod(session, modelClass, gameCenter);
             String[] candidates = (recordSign != null && "k".equals(recordSign.getName()))
                     ? new String[]{"i", "e"}
                     : new String[]{"e", "i"};
@@ -914,26 +1247,42 @@ public final class NeoStoreAdapter implements HostAdapter {
             session.hook(gromoreSplash, "isAdReady", chain -> Boolean.FALSE);
         }
 
-        // RedMagicOS 11's shipped store/game-center path does not use the
-        // Alex adapter for the launch ad. SplashFragment.g0() creates the
-        // SSP SplashAd, attaches its view, and starts the impression request
-        // directly. Complete the OEM no-data path instead of creating that
-        // ad view; G() schedules the normal onCloseSplash transition.
+        // RedMagicOS 11's shipped store path does not use the Alex adapter for the
+        // launch ad. SplashFragment creates the SSP SplashAd (n(j2.e, boolean, long) in
+        // NeoStore 4.9.7; g0(g2.d, boolean, long) in older builds), image splash
+        // W(String, boolean, long), or common splash h0(...). Complete the OEM no-data
+        // transition (J() in 4.9.7; G()/V() in older builds) instead of showing the ad.
         Class<?> splashFragment = session.findOptionalClass(
                 "cn.nubia.neostore.ui.start.SplashFragment");
-        Class<?> splashModel = session.findOptionalClass("g2.d", "s2.c");
-        if (splashFragment != null && splashModel != null) {
-            session.hookAny(splashFragment, new String[]{"g0", "H0"}, chain -> {
-                // g0/G is the NeoStore branch; H0/V is the current
-                // NeoGameCenter branch. Both V/G enter the OEM no-data path
-                // and schedule the normal main-activity transition.
-                if (HookValues.findNoArgMethod(chain.getThisObject(), "V") != null) {
-                    HookValues.invokeNoArg(chain.getThisObject(), "V");
-                } else {
-                    HookValues.invokeNoArg(chain.getThisObject(), "G");
+        Class<?> splashModel = session.findOptionalClass("j2.e", "g2.d");
+        if (splashFragment != null) {
+            HookSession.HookCallback skipSplashTransition = chain -> {
+                Object owner = chain.getThisObject();
+                if (HookValues.findNoArgMethod(owner, "J") != null) {
+                    HookValues.invokeNoArg(owner, "J");
+                } else if (HookValues.findNoArgMethod(owner, "V") != null) {
+                    HookValues.invokeNoArg(owner, "V");
+                } else if (HookValues.findNoArgMethod(owner, "G") != null) {
+                    HookValues.invokeNoArg(owner, "G");
                 }
                 return null;
-            }, splashModel, boolean.class, long.class);
+            };
+            if (splashModel != null) {
+                session.hookAny(splashFragment, new String[]{"n", "g0"},
+                        skipSplashTransition, splashModel, boolean.class, long.class);
+            }
+            if (!session.findMethods(splashFragment, "W",
+                    String.class, boolean.class, long.class).isEmpty()) {
+                session.hook(splashFragment, "W", skipSplashTransition,
+                        String.class, boolean.class, long.class);
+            }
+            if (!session.findMethods(splashFragment, "h0",
+                    String.class, String.class, String.class, String.class,
+                    String.class, String.class, boolean.class).isEmpty()) {
+                session.hook(splashFragment, "h0", skipSplashTransition,
+                        String.class, String.class, String.class, String.class,
+                        String.class, String.class, boolean.class);
+            }
             session.hook(splashFragment, "onCreateView", chain -> {
                 Object result = chain.proceed();
                 if (result instanceof View) {
@@ -947,12 +1296,12 @@ public final class NeoStoreAdapter implements HostAdapter {
             }, android.view.LayoutInflater.class, android.view.ViewGroup.class,
                     android.os.Bundle.class);
             session.log("NEOSTORE_SSP_SPLASH_AD_DISABLED model="
-                    + splashModel.getName());
+                    + (splashModel != null ? splashModel.getName() : "none"));
         }
 
         // The post-home recommendation is a DialogFragment and does not use
-        // the banner factory. Suppress its show entry for both store and game
-        // center processes while keeping normal FragmentManager operation.
+        // the banner factory. Suppress its show entry while keeping normal
+        // FragmentManager operation.
         Class<?> popup = session.findOptionalClass(
                 "cn.nubia.neostore.ui.popupad.PopupAdFragment");
         Class<?> fragmentManager = session.findOptionalClass(
@@ -974,13 +1323,11 @@ public final class NeoStoreAdapter implements HostAdapter {
             }
         }
 
-        // NeoStore's application-center presenter has a second entry point
-        // before PopupAdFragment.O0(): f(Activity,t0) creates the fragment
-        // and then invokes O0().  Suppressing only O0() leaves the controller
-        // alive and permits a cached/native ad window to be attached by the
-        // presenter.  Stop that presentation path as well; this method is
-        // private and is therefore intentionally resolved through HookSession.
-        Class<?> popupController = session.findOptionalClass("f2.a2");
+        // NeoStore's PopupAdHelper (i2.b2 in 4.9.7; f2.a2 in older builds) handles
+        // both banner popups via f(Activity, t0) and SSP insert ads via
+        // onGetPopupAdSuccess(r0). Suppress both so neither PopupAdFragment nor
+        // native insert-ad windows can be shown after reaching HomeActivity.
+        Class<?> popupController = session.findOptionalClass("i2.b2", "f2.a2");
         Class<?> popupHostActivity = session.findOptionalClass("android.app.Activity");
         Class<?> popupModelType = session.findOptionalClass(
                 "cn.nubia.neostore.model.t0");
@@ -988,7 +1335,10 @@ public final class NeoStoreAdapter implements HostAdapter {
                 && popupModelType != null) {
             session.hook(popupController, "f", chain -> null,
                     popupHostActivity, popupModelType);
-            session.log("NEOSTORE_POPUP_CONTROLLER_DISABLED");
+            for (Method m : session.findMethods(popupController, "onGetPopupAdSuccess")) {
+                session.hook(m, chain -> null);
+            }
+            session.log("NEOSTORE_POPUP_CONTROLLER_DISABLED class=" + popupController.getName());
         }
 
         session.log("NEOSTORE_SPLASH_AD_READY_BYPASS_HOOKED");
