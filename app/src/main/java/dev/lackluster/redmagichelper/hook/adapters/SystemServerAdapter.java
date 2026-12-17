@@ -64,17 +64,29 @@ public final class SystemServerAdapter implements HostAdapter {
                     "com.android.server.audio.AudioService$SoundDoseHelper",
                     "com.android.server.audio.AudioService"
             );
+            boolean isSoundDoseHelper = soundDose != null
+                    && soundDose.getName().contains("SoundDoseHelper");
+            // In Android 14-16 SoundDoseHelper, checkSafeMediaVolume(_l) returns TRUE when
+            // volume EXCEEDS the safe limit (triggering the warning dialog) and FALSE when safe.
+            // Legacy AudioService.checkSafeMediaVolume had the inverted convention (TRUE = safe).
             session.hook(soundDose, "checkSafeMediaVolume", chain -> {
-                Object original = chain.proceed();
-                return isBooleanReturn(chain) ? Boolean.TRUE : original;
+                if (isBooleanReturn(chain)) {
+                    return isSoundDoseHelper ? Boolean.FALSE : Boolean.TRUE;
+                }
+                return chain.proceed();
             });
-            session.hook(soundDose, "raiseVolumeDisplaySafeMediaVolume", chain -> null);
+            if (isSoundDoseHelper && !session.findMethods(soundDose, "checkSafeMediaVolume_l").isEmpty()) {
+                session.hook(soundDose, "checkSafeMediaVolume_l", chain -> Boolean.FALSE);
+            }
+            session.hook(soundDose, "raiseVolumeDisplaySafeMediaVolume", chain -> Boolean.FALSE);
             session.hook(soundDose, "willDisplayWarningAfterCheckVolume", chain -> Boolean.FALSE);
-            Class<?> audioService = session.findClass("com.android.server.audio.AudioService");
-            // Recent builds keep this gate only in SoundDoseHelper.  Hook the
+            Class<?> audioService = session.findOptionalClass("com.android.server.audio.AudioService");
+            // Recent builds keep this gate only in SoundDoseHelper. Hook the
             // legacy AudioService declaration only when a vendor build still
             // exposes it, otherwise avoid a false capability warning.
-            if (!session.findMethods(audioService, "checkSafeMediaVolume").isEmpty()) {
+            if (audioService != null
+                    && !audioService.equals(soundDose)
+                    && !session.findMethods(audioService, "checkSafeMediaVolume").isEmpty()) {
                 session.hook(audioService, "checkSafeMediaVolume", chain -> {
                     Object original = chain.proceed();
                     return isBooleanReturn(chain) ? Boolean.TRUE : original;
@@ -106,7 +118,9 @@ public final class SystemServerAdapter implements HostAdapter {
             Class<?> captureInternal = session.findOptionalClass(
                     "android.window.ScreenCaptureInternal");
             Class<?> capture = session.findClass("android.window.ScreenCapture");
-            installCapturePolicyHooks(session, captureInternal);
+            if (captureInternal != null) {
+                installCapturePolicyHooks(session, captureInternal);
+            }
             installCapturePolicyHooks(session, capture);
         }
 
@@ -123,16 +137,32 @@ public final class SystemServerAdapter implements HostAdapter {
             Class<?> replyUtils = session.findOptionalClass("android.app.WindowReplyUtils");
             if (replyUtils != null) {
                 session.hook(replyUtils, "isForceSupportWhiteListForWR", chain -> Boolean.TRUE);
+                if (!session.findMethods(replyUtils, "isForceSupportWhiteListClassForWR").isEmpty()) {
+                    session.hook(replyUtils, "isForceSupportWhiteListClassForWR", chain -> Boolean.TRUE);
+                }
+                if (!session.findMethods(replyUtils, "isSystemAppWhiteListForWR").isEmpty()) {
+                    session.hook(replyUtils, "isSystemAppWhiteListForWR", chain -> Boolean.TRUE);
+                }
+                if (!session.findMethods(replyUtils, "isUnSystemAppBlackListForWR").isEmpty()) {
+                    session.hook(replyUtils, "isUnSystemAppBlackListForWR", chain -> Boolean.FALSE);
+                }
             }
             Class<?> atm = session.findOptionalClass("com.android.server.wm.ActivityTaskManagerService");
             if (atm != null) {
-                session.hookAny(atm, new String[]{
+                for (String legacyName : new String[]{
                         "isSupportFreeformWindow", "supportMultiWindow", "isSupportSplitScreen"
-                }, chain -> Boolean.TRUE);
+                }) {
+                    for (Method m : session.findMethods(atm, legacyName)) {
+                        session.hook(m, chain -> Boolean.TRUE);
+                    }
+                }
             }
             Class<?> task = session.findOptionalClass("com.android.server.wm.Task");
             if (task != null) {
                 session.hook(task, "isResizeable", chain -> Boolean.TRUE);
+                if (!session.findMethods(task, "supportsFreeformInDisplayArea").isEmpty()) {
+                    session.hook(task, "supportsFreeformInDisplayArea", chain -> Boolean.TRUE);
+                }
             }
             Class<?> zteFeature = session.findOptionalClass("android.util.ZteFeature");
             if (zteFeature != null) {
@@ -451,6 +481,9 @@ public final class SystemServerAdapter implements HostAdapter {
         if (zteTrack != null) {
             for (Method m : session.findMethods(zteTrack, "sendEvent")) {
                 session.hook(m, chain -> null);
+            }
+            for (Method m : session.findMethods(zteTrack, "doBind")) {
+                session.hook(m, chain -> Boolean.FALSE);
             }
             for (Method m : session.findMethods(zteTrack, "bindServiceInvoked")) {
                 session.hook(m, chain -> null);

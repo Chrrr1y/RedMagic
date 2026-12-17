@@ -260,7 +260,6 @@ public final class TelemetryAdapter implements HostAdapter {
                 "com.system.tlib.PackageInstallReceiver",
                 "com.system.tlib.PushCallbackReceiver",
                 "com.system.tlib.RuntimeReceiver",
-                "com.zte.aliveupdate.receiver.AlarmReceiver",
                 "com.zte.aliveupdate.receiver.AliveDownloadedReceiver",
                 "com.zte.aliveupdate.receiver.AliveInstallReceiver",
                 "com.zte.aliveupdate.receiver.ApexRebootReceiver",

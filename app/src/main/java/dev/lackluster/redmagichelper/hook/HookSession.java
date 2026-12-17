@@ -38,6 +38,7 @@ public final class HookSession {
     private final AtomicInteger installedHooks = new AtomicInteger();
     private final AtomicInteger missingCapabilities = new AtomicInteger();
     private final AtomicInteger failedHooks = new AtomicInteger();
+    private final AtomicReference<String> firstMissing = new AtomicReference<>();
     private final AtomicReference<String> firstFailure = new AtomicReference<>();
     private final AtomicReference<Throwable> firstFailureCause = new AtomicReference<>();
 
@@ -368,7 +369,10 @@ public final class HookSession {
     }
 
     private void recordMissing(String detail) {
-        missingCapabilities.incrementAndGet();
+        if (missingCapabilities.getAndIncrement() == 0) {
+            firstMissing.set(detail);
+        }
+        HookLog.missing(packageName, detail);
     }
 
     public void recordFailure(String detail, Throwable error) {
@@ -515,7 +519,7 @@ public final class HookSession {
 
     public void logScanSummary() {
         HookLog.hookResult(packageName, installedHooks.get(), missingCapabilities.get(),
-                failedHooks.get(), firstFailure.get(), firstFailureCause.get());
+                failedHooks.get(), firstMissing.get(), firstFailure.get(), firstFailureCause.get());
     }
 
     public void unhookAll() {
@@ -587,6 +591,13 @@ public final class HookSession {
             );
             if (res != null) {
                 return config.updateFromProvider(res);
+            }
+        } catch (IllegalArgumentException | SecurityException t) {
+            // Expected on RedMagicOS/Android 14+ when the helper process is not running
+            // (OEM background provider start restriction or package-visibility filtering).
+            // Only treat this as an error when remote preferences were also unavailable.
+            if (!config.hasRemotePreferences()) {
+                HookLog.error(packageName, "CONFIG_SYNC_FROM_PROVIDER_FAIL", t);
             }
         } catch (Throwable t) {
             HookLog.error(packageName, "CONFIG_SYNC_FROM_PROVIDER_FAIL", t);

@@ -327,30 +327,64 @@ public final class GameAssistAdapter implements HostAdapter {
                 session.log("GAME_ASSIST_AUDIO_EQUALIZER_DTS_GATE_BYPASSED");
             }
             if (shoulderEnabled) {
-                // The stock Utils.L() is the final hide-key decision used by
-                // SubViewController.  Its built-in package list contains
-                // com.tencent.tmgp.sgame, so the shoulder-key button is
-                // hidden for King of Glory even after the capability gates
-                // above report support. Keep the bypass limited to the
-                // affected official King of Glory package family.
-                session.hook(utils, "L", chain -> {
-                    Object packageName = HookValues.arg(chain, 0);
-                    if (isKingOfGloryPackage(packageName)) {
-                        session.log("GAME_ASSIST_SHOULDER_ENTRY_BLACKLIST_BYPASSED package="
-                                + packageName);
-                        return Boolean.FALSE;
+                // On RedMagicOS 11.0.18MR1 (GameAssist 16.5), the hide-key package
+                // blacklist moved from Utils.L(String) into SubViewController.W(String)
+                // (with hardcoded list w containing 王者荣耀/国际服/火影忍者).
+                Class<?> subViewController = session.findOptionalClass(
+                        "cn.nubia.gameassist.operation.SubViewController");
+                if (subViewController != null) {
+                    session.hookStructural(subViewController, new String[]{"W"},
+                            boolean.class, Boolean.FALSE, chain -> {
+                                Object packageName = HookValues.arg(chain, 0);
+                                if (globalBlacklistBypass || isKingOfGloryPackage(packageName)
+                                        || "com.tencent.KiHan".equals(packageName)) {
+                                    session.log("GAME_ASSIST_SHOULDER_ENTRY_BLACKLIST_BYPASSED package="
+                                            + packageName);
+                                    return Boolean.FALSE;
+                                }
+                                return chain.proceed();
+                            }, String.class);
+                }
+                // Keep legacy Utils.L(String) fallback only when the build actually
+                // exposes a boolean(String) overload (in 16.5 Utils.L became boolean(Context)).
+                List<Method> legacyHideKey = session.findMethods(utils, "L", String.class);
+                for (Method m : legacyHideKey) {
+                    if (m.getReturnType() == boolean.class) {
+                        session.hook(m, chain -> {
+                            Object packageName = HookValues.arg(chain, 0);
+                            if (isKingOfGloryPackage(packageName)) {
+                                session.log("GAME_ASSIST_SHOULDER_ENTRY_BLACKLIST_BYPASSED package="
+                                        + packageName);
+                                return Boolean.FALSE;
+                            }
+                            return chain.proceed();
+                        });
                     }
-                    return chain.proceed();
-                }, String.class);
+                }
                 session.log("GAME_ASSIST_SHOULDER_ENTRY_VISIBILITY_REPAIRED");
             }
+            if (forceOverlay) {
+                // Utils.c(Context) calls checkFloatingWindowPermission via ContentProvider
+                // and redirects to the permission prompt when false.
+                Method checkFloatPerm = session.findStructuralMethod(
+                        utils, new String[]{"c"}, boolean.class, Boolean.TRUE, Context.class);
+                if (checkFloatPerm != null) {
+                    session.hook(checkFloatPerm, chain -> Boolean.TRUE);
+                }
+            }
             if (superResolutionUnlimited || audioEqualizerAllGames) {
-                session.hook(utils, "P", chain -> {
-                    if (IN_SR_TILE_ACTION.get() > 0 || IN_FREEFORM_BYPASS.get() > 0) {
-                        return Boolean.FALSE;
-                    }
-                    return chain.proceed();
-                }, Context.class);
+                // isInFreeformMode (hasWindowReply) shifted from Utils.P(Context) to
+                // Utils.M(Context) in GameAssist 16.5 (where P(Context) is now a void
+                // synthetic version-saver lambda). Require boolean return type explicitly.
+                Method freeformCheck = findBooleanContextMethod(utils, "M", "P");
+                if (freeformCheck != null) {
+                    session.hook(freeformCheck, chain -> {
+                        if (IN_SR_TILE_ACTION.get() > 0 || IN_FREEFORM_BYPASS.get() > 0) {
+                            return Boolean.FALSE;
+                        }
+                        return chain.proceed();
+                    });
+                }
             }
             session.log("GAME_ASSIST_TILE_CAPABILITY_FILTER_REPAIRED");
         }
@@ -386,10 +420,16 @@ public final class GameAssistAdapter implements HostAdapter {
                 session.log("GAME_ASSIST_SUPER_RESOLUTION_FEATURE_GATES_ENABLED");
             }
             if (forceOverlay) {
-                session.hook(zteFeature, "isSupportFloatWindow",
-                        chain -> Boolean.TRUE);
-                session.hook(zteFeature, "isSupportAppFloat",
-                        chain -> Boolean.TRUE);
+                for (String name : new String[]{
+                        "supportWindowReply",
+                        "isSupportMagicWindow",
+                        "isSupportFloatWindow",
+                        "isSupportAppFloat"
+                }) {
+                    for (Method m : session.findMethods(zteFeature, name)) {
+                        session.hook(m, chain -> Boolean.TRUE);
+                    }
+                }
                 session.log("GAME_ASSIST_FORCE_OVERLAY_FEATURE_GATES_ENABLED");
             }
             if (voiceUnfreeze) {
@@ -593,6 +633,24 @@ public final class GameAssistAdapter implements HostAdapter {
                 || "com.levelinfinite.sgameGlobal.midaspay".equals(value);
     }
 
+    private static Method findBooleanContextMethod(Class<?> type, String... names) {
+        if (type == null || names == null) {
+            return null;
+        }
+        for (String name : names) {
+            try {
+                Method m = type.getDeclaredMethod(name, Context.class);
+                if (Modifier.isStatic(m.getModifiers())
+                        && m.getReturnType() == boolean.class
+                        && !m.isSynthetic()) {
+                    return m;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
     private static boolean isSafeBlacklistKey(
             String key, boolean shoulderEnabled, boolean comboEnabled,
             boolean superResolutionEnabled, boolean vibrationEnabled,
@@ -600,7 +658,8 @@ public final class GameAssistAdapter implements HostAdapter {
         if (globalBlacklistBypass && key.startsWith("game_assist_black_list_")) {
             return true;
         }
-        if ("game_assist_black_list_range_line".equals(key)) {
+        if ("game_assist_black_list_range_line".equals(key)
+                || "game_assist_black_list_touch_key".equals(key)) {
             return shoulderEnabled;
         }
         if ("game_assist_black_list_keylink".equals(key)

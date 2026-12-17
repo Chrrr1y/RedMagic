@@ -50,6 +50,18 @@ public final class HookLog {
             String firstFailure,
             Throwable error
     ) {
+        hookResult(component, installed, missing, failed, null, firstFailure, error);
+    }
+
+    public static void hookResult(
+            String component,
+            int installed,
+            int missing,
+            int failed,
+            String firstMissing,
+            String firstFailure,
+            Throwable error
+    ) {
         if (!BuildConfig.DEBUG) {
             return;
         }
@@ -66,6 +78,9 @@ public final class HookLog {
                 + " installed=" + installed
                 + " missing=" + missing
                 + " failed=" + failed;
+        if (firstMissing != null && !firstMissing.isEmpty()) {
+            line += " firstMissing=" + clean(firstMissing);
+        }
         if (firstFailure != null && !firstFailure.isEmpty()) {
             line += " firstFailure=" + clean(firstFailure);
         }
@@ -77,6 +92,34 @@ public final class HookLog {
         } else {
             Log.i(TAG, line);
         }
+    }
+
+    public static void info(String component, String message) {
+        if (!BuildConfig.DEBUG) {
+            return;
+        }
+        String normalizedComponent = clean(component);
+        String normalizedMessage = clean(message);
+        if (normalizedMessage.isEmpty()) {
+            return;
+        }
+        Log.i(TAG, "INFO component=" + normalizedComponent + " event=" + normalizedMessage);
+    }
+
+    public static void missing(String component, String detail) {
+        if (!BuildConfig.DEBUG) {
+            return;
+        }
+        String normalizedComponent = clean(component);
+        String normalizedDetail = clean(detail);
+        if (normalizedDetail.isEmpty()) {
+            return;
+        }
+        String key = "MISSING\n" + normalizedComponent + '\n' + normalizedDetail;
+        if (!REPORTED_ERRORS.add(key)) {
+            return;
+        }
+        Log.w(TAG, "MISSING component=" + normalizedComponent + " detail=" + normalizedDetail);
     }
 
     private static String clean(String value) {

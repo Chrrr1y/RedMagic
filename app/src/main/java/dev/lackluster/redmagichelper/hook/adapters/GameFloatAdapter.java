@@ -32,6 +32,11 @@ public final class GameFloatAdapter implements HostAdapter {
                 session.hook(floatUtil, "isSupportFloatWindow", chain -> Boolean.TRUE);
                 session.hook(floatUtil, "canDrawOverlays", chain -> Boolean.TRUE);
             }
+            Class<?> quickHideFloat = session.findOptionalClass(
+                    "cn.zte.gamefloat.precisionctl.QuickHideFloatView");
+            if (quickHideFloat != null) {
+                session.hook(quickHideFloat, "canDrawOverlays", chain -> Boolean.TRUE);
+            }
             session.hook(android.provider.Settings.class, "canDrawOverlays",
                     chain -> Boolean.TRUE, Context.class);
             session.log("GAME_FLOAT_FORCE_OVERLAY_CAPABILITY_ENABLED");

@@ -318,10 +318,27 @@ public final class GameLauncherAdapter implements HostAdapter {
         }
 
         if (forceOverlay) {
+            if (featureUtil != null && !session.findMethods(featureUtil, "windowReplyEnable").isEmpty()) {
+                session.hook(featureUtil, "windowReplyEnable", chain -> Boolean.TRUE);
+            }
+            Class<?> gameHelperController = session.findOptionalClass(
+                    "cn.nubia.gamelauncher.aimhelper.GameHelperController");
+            if (gameHelperController != null) {
+                session.hook(gameHelperController, "canDrawOverlays", chain -> Boolean.TRUE);
+            }
+            Class<?> quickHideFloat = session.findOptionalClass(
+                    "cn.nubia.gamelauncher.aimhelper.QuickHideFloatView");
+            if (quickHideFloat != null) {
+                session.hook(quickHideFloat, "canDrawOverlays", chain -> Boolean.TRUE);
+            }
             if (controlPanelFeatures != null) {
-                session.hook(controlPanelFeatures, "isFloatAppSupported", chain -> Boolean.TRUE);
-                session.hook(controlPanelFeatures, "isSupportFloatWindow", chain -> Boolean.TRUE);
-                session.hook(controlPanelFeatures, "isSupportAppFloat", chain -> Boolean.TRUE);
+                for (String legacyName : new String[]{
+                        "isFloatAppSupported", "isSupportFloatWindow", "isSupportAppFloat"
+                }) {
+                    for (Method m : session.findMethods(controlPanelFeatures, legacyName)) {
+                        session.hook(m, chain -> Boolean.TRUE);
+                    }
+                }
             }
             session.log("GAME_FORCE_OVERLAY_CAPABILITY_ENABLED");
         }

@@ -13,6 +13,10 @@ import dev.lackluster.redmagichelper.util.ClockPolicy;
 public final class WeatherAdapter implements HostAdapter {
     @Override
     public void install(HookSession session) {
+        if (!session.config().getBoolean("system_time_component_desktop_show_period", false)) {
+            session.log("WEATHER_CLOCK_PERIOD_DISABLED");
+            return;
+        }
         session.hook(TextClock.class, "onTimeChanged", chain -> {
             Object result = chain.proceed();
             Object owner = chain.getThisObject();

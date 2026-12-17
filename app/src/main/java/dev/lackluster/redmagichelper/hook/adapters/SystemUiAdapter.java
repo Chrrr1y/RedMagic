@@ -1891,7 +1891,10 @@ public final class SystemUiAdapter implements HostAdapter {
                 return;
             }
         }
-        session.missing("systemui-alert-window-notification-capability");
+        // On Android 14-16 (RedMagicOS 11), AlertWindowNotification lives exclusively
+        // in system_server (com.android.server.wm.AlertWindowNotification) and is handled
+        // by SystemServerAdapter; do not record a false missing capability here.
+        session.log("SYSTEMUI_ALERT_WINDOW_NOTIFICATION_DEFERRED_TO_SYSTEM_SERVER");
     }
 
     private static final class WindowManagerFlags {
